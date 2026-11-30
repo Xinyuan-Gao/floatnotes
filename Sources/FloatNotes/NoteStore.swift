@@ -230,14 +230,16 @@ final class NoteStore {
         case missing(String)
         case unsaved(String)
         case busy(String)
+        case directoryChanged
 
         var errorDescription: String? {
             switch self {
-            case .invalidName: return "请输入有效的笔记名称。名称不能为空、以点开头，或包含斜杠、冒号等非法字符。"
-            case .exists(let id): return "已存在名为「\(id)」的笔记。"
+            case .invalidName: return "名称不能为空、以点开头，或包含 /、\\、..、冒号等非法字符。"
+            case .exists(let id): return "已存在名为「\(id)」的笔记，请换个名称。"
             case .missing(let id): return "找不到「\(id)」的笔记文件。"
             case .unsaved(let id): return "「\(id)」的最新内容尚未保存，请重试。"
             case .busy(let id): return "「\(id)」正在处理文件操作，请稍后重试。"
+            case .directoryChanged: return "笔记存储目录已更改，请取消后重新操作。"
             }
         }
     }
@@ -246,7 +248,8 @@ final class NoteStore {
         let id = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let invalidCharacters = CharacterSet.controlCharacters
             .union(CharacterSet(charactersIn: "/:\\"))
-        guard !id.isEmpty, !id.hasPrefix("."), id.rangeOfCharacter(from: invalidCharacters) == nil else {
+        guard !id.isEmpty, !id.hasPrefix("."), !id.contains(".."),
+              id.rangeOfCharacter(from: invalidCharacters) == nil else {
             throw FileChangeError.invalidName
         }
         return id
@@ -497,6 +500,25 @@ final class NoteStore {
     }
 
     // MARK: - 新建
+
+    func createEmptyNote(named name: String) throws -> String {
+        let id = try validatedRenameID(name)
+        guard !hasPendingWrite(id) else { throw FileChangeError.exists(id) }
+        let destination = url(for: id)
+        // 用一次排他创建同时检查重名和写盘，即使外部同步刚建了文件也不会覆盖。
+        let descriptor = Darwin.open(destination.path, O_WRONLY | O_CREAT | O_EXCL, mode_t(0o666))
+        guard descriptor >= 0 else {
+            let code = errno
+            if code == EEXIST { throw FileChangeError.exists(id) }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code),
+                          userInfo: [NSFilePathErrorKey: destination.path])
+        }
+        Darwin.close(descriptor)
+        selfWrites[destination.path] = Date()
+        lastWritten[id] = ""
+        notifyChanged()
+        return id
+    }
 
     /// 按标题生成唯一笔记 ID（重名自动加序号）
     func uniqueNoteID(base: String) -> String {

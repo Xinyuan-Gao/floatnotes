@@ -53,6 +53,7 @@ final class NotePanel: NSPanel {
     private(set) var editorView: WebEditorView?
     private(set) var isFormatBarOpen = false
     var onAIRequest: ((AICommand, NSRect) -> Void)?
+    var onRenameRequest: (() -> Void)?
 
     private static let expandedMinimum = NSSize(width: 280, height: 180)
     static let collapsedHeight: CGFloat = 30
@@ -241,6 +242,7 @@ private final class NoteHeaderView: NSView {
         updateTitle(panel.noteID)
         titleLabel.font = .systemFont(ofSize: 12, weight: .medium)
         titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setAccessibilityIdentifier("FloatNotesNoteTitle")
         addSubview(titleLabel)
 
         aiButton.target = self
@@ -269,7 +271,8 @@ private final class NoteHeaderView: NSView {
 
     func updateTitle(_ title: String) {
         titleLabel.stringValue = title
-        titleLabel.toolTip = title
+        titleLabel.toolTip = "\(title)\n双击重命名"
+        needsLayout = true
     }
 
     func updateControls() {
@@ -312,8 +315,9 @@ private final class NoteHeaderView: NSView {
                                 width: buttonWidth, height: height)
         let leading: CGFloat = 33      // 给系统关闭按钮留出空间
         let firstButtonX = aiButton.isHidden ? formatBarButton.frame.minX : aiButton.frame.minX
+        let titleWidth = min(titleLabel.intrinsicContentSize.width, max(0, firstButtonX - leading - 6))
         titleLabel.frame = NSRect(x: leading, y: (bounds.height - 16) / 2,
-                                  width: max(0, firstButtonX - leading - 6), height: 16)
+                                  width: titleWidth, height: 16)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -337,7 +341,12 @@ private final class NoteHeaderView: NSView {
         didDrag = false
         guard let panel else { return }
         if event.clickCount == 2 {
-            panel.toggleCollapse()
+            if titleLabel.frame.contains(convert(event.locationInWindow, from: nil)),
+               let rename = panel.onRenameRequest {
+                rename()
+            } else {
+                panel.toggleCollapse()
+            }
         } else {
             dragOrigin = (panel.convertPoint(toScreen: event.locationInWindow), panel.frame.origin)
         }

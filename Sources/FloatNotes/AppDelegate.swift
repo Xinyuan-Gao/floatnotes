@@ -60,10 +60,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let appMenu = NSMenu()
         appItem.submenu = appMenu
         appMenu.addItem(item("关于悬浮笔记", "orderFrontStandardAboutPanel:", ""))
-        let library = NSMenuItem(title: "📂  笔记目录", action: #selector(openNoteLibrary), keyEquivalent: "")
+        let library = NSMenuItem(title: "笔记目录", symbol: "folder", action: #selector(openNoteLibrary))
         library.target = self
         appMenu.addItem(library)
-        let settings = NSMenuItem(title: "设置…", action: #selector(openSettings), keyEquivalent: ",")
+        let settings = NSMenuItem(title: "设置…", symbol: "gearshape", action: #selector(openSettings), keyEquivalent: ",")
         settings.target = self
         appMenu.addItem(settings)
         appMenu.addItem(.separator())
@@ -615,17 +615,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
 
-        let library = NSMenuItem(title: "📂  笔记目录", action: #selector(openNoteLibrary), keyEquivalent: "")
+        let library = NSMenuItem(title: "笔记目录", symbol: "folder", action: #selector(openNoteLibrary))
         library.target = self
         menu.addItem(library)
 
-        let new = NSMenuItem(title: "＋  新建笔记", action: #selector(newNote), keyEquivalent: "n")
+        let new = NSMenuItem(title: "新建笔记", symbol: "plus", action: #selector(newNote), keyEquivalent: "n")
         new.keyEquivalentModifierMask = [.option, .command]
         new.target = self
         menu.addItem(new)
 
         let isLauncher = menu === launcherMenu
-        let capture = NSMenuItem(title: "✂️  \(captureActionTitle)",
+        let capture = NSMenuItem(title: captureActionTitle, symbol: "scissors",
                                  action: #selector(captureSelectionFromMenu(_:)), keyEquivalent: "e")
         capture.keyEquivalentModifierMask = [.option, .command]
         capture.target = self
@@ -636,14 +636,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(capture)
 
         if Settings.shared.aiEnabled {
-            let ask = NSMenuItem(title: "✨  划词问 AI", action: #selector(askSelectionFromMenu(_:)), keyEquivalent: "i")
+            let ask = NSMenuItem(title: "划词问 AI", symbol: "sparkles",
+                                 action: #selector(askSelectionFromMenu(_:)), keyEquivalent: "i")
             ask.keyEquivalentModifierMask = [.option, .command]
             ask.target = self
             ask.representedObject = capture.representedObject
             menu.addItem(ask)
         }
 
-        let search = NSMenuItem(title: "🔍  搜索笔记…", action: #selector(searchNotes), keyEquivalent: "k")
+        let search = NSMenuItem(title: "搜索笔记…", symbol: "magnifyingglass",
+                                action: #selector(searchNotes), keyEquivalent: "k")
         search.keyEquivalentModifierMask = [.option, .command]
         search.target = self
         menu.addItem(search)
@@ -651,26 +653,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let todayID = DailyNote.todayID()
         let todayCount = DailyNote.entryCount(NoteStore.shared.load(todayID))
         let today = NSMenuItem(
-            title: "📅  今日笔记（\(todayCount) 条）",
+            title: "今日笔记（\(todayCount) 条）", symbol: "calendar",
             action: #selector(openTodayNote), keyEquivalent: "t")
         today.keyEquivalentModifierMask = [.option, .command]
         today.target = self
         menu.addItem(today)
 
         let triage = NSMenuItem(
-            title: "📥  整理今日笔记…\(todayCount > 0 ? "（\(todayCount) 条待整理）" : "")",
+            title: "整理今日笔记…\(todayCount > 0 ? "（\(todayCount) 条待整理）" : "")", symbol: "tray",
             action: #selector(openTriage), keyEquivalent: "g")
         triage.keyEquivalentModifierMask = [.option, .command]
         triage.target = self
         menu.addItem(triage)
 
-        let pin = NSMenuItem(title: "📌  截图并固定…", action: #selector(startPinCapture), keyEquivalent: "a")
+        let pin = NSMenuItem(title: "截图并固定…", symbol: "pin", action: #selector(startPinCapture), keyEquivalent: "a")
         pin.keyEquivalentModifierMask = [.option, .command]
         pin.target = self
         menu.addItem(pin)
 
-        let privacy = NSMenuItem(title: "投屏时隐藏悬浮窗",
-                                 action: #selector(toggleScreenSharePrivacy), keyEquivalent: "")
+        let privacy = NSMenuItem(title: "投屏时隐藏悬浮窗", symbol: "eye.slash",
+                                 action: #selector(toggleScreenSharePrivacy))
         privacy.target = self
         privacy.state = Settings.shared.hideInScreenShare ? .on : .off
         menu.addItem(privacy)
@@ -678,8 +680,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let pinnedCount = PinnedImageManager.shared.count
         if pinnedCount > 0 {
             let closePins = NSMenuItem(
-                title: "关闭全部固定图片（\(pinnedCount) 张）",
-                action: #selector(closeAllPins), keyEquivalent: "")
+                title: "关闭全部固定图片（\(pinnedCount) 张）", symbol: "pin.slash",
+                action: #selector(closeAllPins))
             closePins.target = self
             menu.addItem(closePins)
         }
@@ -690,39 +692,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        let collapse = NSMenuItem(title: "全部收起 / 展开", action: #selector(collapseAll), keyEquivalent: "r")
+        let collapse = NSMenuItem(title: "全部收起 / 展开", symbol: "rectangle.compress.vertical",
+                                  action: #selector(collapseAll), keyEquivalent: "r")
         collapse.keyEquivalentModifierMask = [.option, .command]
         collapse.target = self
         menu.addItem(collapse)
 
-        let toggle = NSMenuItem(title: "显示 / 隐藏全部笔记", action: #selector(toggleAll), keyEquivalent: "h")
+        let toggle = NSMenuItem(title: "显示 / 隐藏全部笔记", symbol: "eye",
+                                action: #selector(toggleAll), keyEquivalent: "h")
         toggle.keyEquivalentModifierMask = [.option, .command]
         toggle.target = self
         menu.addItem(toggle)
 
         let ball = NSMenuItem(
             title: Settings.shared.showFloatingBall ? "隐藏悬浮球" : "显示悬浮球",
+            symbol: "circle.inset.filled",
             action: #selector(toggleFloatingBall), keyEquivalent: "b")
         ball.keyEquivalentModifierMask = [.option, .command]
         ball.target = self
         menu.addItem(ball)
 
         let resetBall = NSMenuItem(
-            title: "把悬浮球移回边缘", action: #selector(resetBallPosition), keyEquivalent: "")
+            title: "把悬浮球移回边缘", symbol: "arrow.left.and.right", action: #selector(resetBallPosition))
         resetBall.target = self
         menu.addItem(resetBall)
 
-        let dock = NSMenuItem(
-            title: Settings.shared.showInDock ? "✓ 在程序坞中显示图标" : "在程序坞中显示图标",
-            action: #selector(toggleDockIcon), keyEquivalent: "")
+        let dock = NSMenuItem(title: "在程序坞中显示图标", symbol: "dock.rectangle",
+                              action: #selector(toggleDockIcon))
         dock.target = self
+        dock.state = Settings.shared.showInDock ? .on : .off
         menu.addItem(dock)
 
-        let cover = NSMenuItem(
-            title: Settings.shared.coverMenuBar ? "✓ 盖住菜单栏和程序坞" : "盖住菜单栏和程序坞",
-            action: #selector(toggleCover), keyEquivalent: "l")
+        let cover = NSMenuItem(title: "盖住菜单栏和程序坞", symbol: "macwindow",
+                               action: #selector(toggleCover), keyEquivalent: "l")
         cover.keyEquivalentModifierMask = [.option, .command]
         cover.target = self
+        cover.state = Settings.shared.coverMenuBar ? .on : .off
         menu.addItem(cover)
 
         menu.addItem(.separator())
@@ -731,39 +736,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        let permTitle = ScreenCapture.hasPermission
-            ? "屏幕录制权限：已授权"
-            : "⚠️  屏幕录制权限：未授权（点此处理）"
-        let perm = NSMenuItem(title: permTitle,
-                              action: #selector(showPermissionHelp), keyEquivalent: "")
+        let hasCapturePermission = ScreenCapture.hasPermission
+        let permTitle = hasCapturePermission ? "屏幕录制权限：已授权" : "屏幕录制权限：未授权（点此处理）"
+        let perm = NSMenuItem(title: permTitle, symbol: hasCapturePermission ? "checkmark.shield" : "exclamationmark.triangle",
+                              action: #selector(showPermissionHelp))
         perm.target = self
         menu.addItem(perm)
 
         menu.addItem(.separator())
 
-        let settings = NSMenuItem(title: "设置…", action: #selector(openSettings), keyEquivalent: ",")
+        let settings = NSMenuItem(title: "设置…", symbol: "gearshape", action: #selector(openSettings), keyEquivalent: ",")
         settings.target = self
         menu.addItem(settings)
 
-        let folder = NSMenuItem(title: "打开笔记文件夹", action: #selector(openNotesFolder), keyEquivalent: "")
+        let folder = NSMenuItem(title: "打开笔记文件夹", symbol: "folder", action: #selector(openNotesFolder))
         folder.target = self
         menu.addItem(folder)
 
-        let maintenance = menu.addItem(withTitle: "维护与诊断", action: nil, keyEquivalent: "")
+        let maintenance = NSMenuItem(title: "维护与诊断", symbol: "wrench.and.screwdriver", action: nil)
         let maintenanceMenu = NSMenu()
-        for (title, action) in [
-            ("内存诊断", #selector(printPerf)),
-            ("窗口诊断", #selector(printDiagnostics)),
-            ("清理未使用的附件…", #selector(cleanupAttachments)),
-            ("重启悬浮笔记", #selector(restartApp)),
+        for (title, symbol, action) in [
+            ("内存诊断", "memorychip", #selector(printPerf)),
+            ("窗口诊断", "macwindow", #selector(printDiagnostics)),
+            ("清理未使用的附件…", "trash", #selector(cleanupAttachments)),
+            ("重启悬浮笔记", "arrow.clockwise", #selector(restartApp)),
         ] {
-            maintenanceMenu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
+            let item = NSMenuItem(title: title, symbol: symbol, action: action)
+            item.target = self
+            maintenanceMenu.addItem(item)
         }
         maintenance.submenu = maintenanceMenu
+        menu.addItem(maintenance)
 
         menu.addItem(.separator())
 
-        let quit = NSMenuItem(title: "退出悬浮笔记", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let quit = NSMenuItem(title: "退出悬浮笔记", symbol: "power",
+                              action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quit)
     }
 
@@ -783,24 +791,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let management = NSMenu()
         for id in recents {
             let isOpen = NoteWindowManager.shared.panel(for: id) != nil
-            let open = menu.addItem(withTitle: "    \(isOpen ? "●" : "○") \(id)",
-                                    action: #selector(openRecent(_:)), keyEquivalent: "")
+            let open = NSMenuItem(title: id, symbol: isOpen ? "doc.text.fill" : "doc.text",
+                                  action: #selector(openRecent(_:)))
             open.target = self
             open.representedObject = id
+            menu.addItem(open)
 
             let actions = NSMenu()
-            let reveal = actions.addItem(withTitle: "在访达中显示",
-                                         action: #selector(revealRecent(_:)), keyEquivalent: "")
+            let reveal = NSMenuItem(title: "在访达中显示", symbol: "folder",
+                                    action: #selector(revealRecent(_:)))
             reveal.target = self
             reveal.representedObject = id
+            actions.addItem(reveal)
             actions.addItem(.separator())
-            let delete = actions.addItem(withTitle: "删除…",
-                                         action: #selector(deleteRecent(_:)), keyEquivalent: "")
+            let delete = NSMenuItem(title: "删除…", symbol: "trash", action: #selector(deleteRecent(_:)))
             delete.target = self
             delete.representedObject = id
-            management.addItem(withTitle: id, action: nil, keyEquivalent: "").submenu = actions
+            actions.addItem(delete)
+            let managed = NSMenuItem(title: id, symbol: "doc.text", action: nil)
+            managed.submenu = actions
+            management.addItem(managed)
         }
-        menu.addItem(withTitle: "管理最近笔记", action: nil, keyEquivalent: "").submenu = management
+        let manage = NSMenuItem(title: "管理最近笔记", symbol: "folder.badge.gearshape", action: nil)
+        manage.submenu = management
+        menu.addItem(manage)
     }
 
     // MARK: - 悬浮球
@@ -923,7 +937,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - 动作
 
-    @objc private func newNote() { NoteWindowManager.shared.newNote() }
+    @objc private func newNote() { NoteWindowManager.shared.promptNewNote() }
 
     @objc private func openRecent(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
@@ -1385,17 +1399,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        let root = NSMenuItem(title: "当前笔记：\(id.prefix(28))", action: nil, keyEquivalent: "")
+        let root = NSMenuItem(title: "当前笔记：\(id.prefix(28))", symbol: "doc.text", action: nil)
         let sub = NSMenu()
 
         // 透明度
-        let opacityItem = NSMenuItem(title: "透明度", action: nil, keyEquivalent: "")
+        let opacityItem = NSMenuItem(title: "透明度", symbol: "circle.lefthalf.filled", action: nil)
         let opacityMenu = NSMenu()
         let current = Settings.shared.opacity(for: id)
         for pct in [100, 90, 80, 70, 55, 40] {
             let v = Double(pct) / 100.0
-            let mi = NSMenuItem(title: "\(abs(current - v) < 0.01 ? "✓ " : "")\(pct)%",
+            let mi = NSMenuItem(title: "\(pct)%",
                                 action: #selector(setOpacityAction(_:)), keyEquivalent: "")
+            mi.state = abs(current - v) < 0.01 ? .on : .off
             mi.target = self
             mi.representedObject = ["id": id, "value": v]
             opacityMenu.addItem(mi)
@@ -1404,12 +1419,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sub.addItem(opacityItem)
 
         // 主题
-        let themeItem = NSMenuItem(title: "主题", action: nil, keyEquivalent: "")
+        let themeItem = NSMenuItem(title: "主题", symbol: "sun.max", action: nil)
         let themeMenu = NSMenu()
         let curTheme = Settings.shared.theme(for: id)
         for (key, label) in [("auto", "跟随系统"), ("light", "浅色"), ("dark", "深色")] {
-            let mi = NSMenuItem(title: "\(curTheme == key ? "✓ " : "")\(label)",
+            let mi = NSMenuItem(title: label,
                                 action: #selector(setThemeAction(_:)), keyEquivalent: "")
+            mi.state = curTheme == key ? .on : .off
             mi.target = self
             mi.representedObject = ["id": id, "value": key]
             themeMenu.addItem(mi)
@@ -1418,22 +1434,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sub.addItem(themeItem)
 
         // 背景（单篇覆盖）
-        let bgItem = NSMenuItem(title: "背景", action: nil, keyEquivalent: "")
+        let bgItem = NSMenuItem(title: "背景", symbol: "photo", action: nil)
         let bgMenu = NSMenu()
         let curBG = Settings.shared.background(for: id)
         let followsGlobal = !Settings.shared.hasOwnBackground(id)
 
         let follow = NSMenuItem(
-            title: (followsGlobal ? "✓ " : "") + "跟随全局（\(BackgroundCatalog.label(for: Settings.shared.noteBackground))）",
+            title: "跟随全局（\(BackgroundCatalog.label(for: Settings.shared.noteBackground))）",
             action: #selector(setBackgroundAction(_:)), keyEquivalent: "")
+        follow.state = followsGlobal ? .on : .off
         follow.target = self
         follow.representedObject = ["id": id, "value": NSNull()]
         bgMenu.addItem(follow)
         bgMenu.addItem(.separator())
 
         for opt in BackgroundCatalog.all {
-            let mi = NSMenuItem(title: (!followsGlobal && curBG == opt.key ? "✓ " : "") + opt.label,
+            let mi = NSMenuItem(title: opt.label,
                                 action: #selector(setBackgroundAction(_:)), keyEquivalent: "")
+            mi.state = !followsGlobal && curBG == opt.key ? .on : .off
             mi.target = self
             mi.representedObject = ["id": id, "value": opt.key]
             bgMenu.addItem(mi)
@@ -1443,8 +1461,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // 置顶开关
         let pinned = NoteWindowManager.shared.panel(for: id)?.isPinnedOnTop ?? true
-        let pin = NSMenuItem(title: "保持置顶",
-                             action: #selector(togglePinAction(_:)), keyEquivalent: "")
+        let pin = NSMenuItem(title: "保持置顶", symbol: "pin",
+                             action: #selector(togglePinAction(_:)))
         pin.state = pinned ? .on : .off
         pin.target = self
         pin.representedObject = id
@@ -1453,7 +1471,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         sub.addItem(.separator())
 
         // 导出
-        let exportItem = NSMenuItem(title: "导出 / 复制", action: nil, keyEquivalent: "")
+        let exportItem = NSMenuItem(title: "导出 / 复制", symbol: "square.and.arrow.up", action: nil)
         let exportMenu = NSMenu()
         for (sel, label) in [
             (#selector(exportRTF), "存为 RTF…"),
@@ -1650,7 +1668,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lines.append("新建前磁盘上共 \(before.count) 篇笔记")
         let openBefore = Set(NoteWindowManager.shared.openIDs)
 
-        // 走真实的 ⌥⌘N 路径（不是自己拼 open(id)），否则测不到 newNote() 里的建文件逻辑
+        // 走程序化新建路径，验证 newNote() 的建文件逻辑。
         NoteWindowManager.shared.newNote()
         let fresh = NoteWindowManager.shared.openIDs.filter { !openBefore.contains($0) }
         guard let id = fresh.first else {

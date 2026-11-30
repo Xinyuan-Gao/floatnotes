@@ -89,13 +89,10 @@ struct PinnedAnnotation {
         }
 
         var contrastingColor: NSColor {
-            let ink = color
-            func linear(_ channel: CGFloat) -> CGFloat {
-                channel <= 0.04045 ? channel / 12.92 : pow((channel + 0.055) / 1.055, 2.4)
+            switch self {
+            case .red, .green, .blue, .black: return .white
+            case .yellow, .white: return .black
             }
-            let luminance = 0.2126 * linear(ink.redComponent)
-                + 0.7152 * linear(ink.greenComponent) + 0.0722 * linear(ink.blueComponent)
-            return luminance > 0.179 ? .black : .white
         }
     }
 
@@ -103,33 +100,51 @@ struct PinnedAnnotation {
         var style: Style
         var weight = 1
         var ink: Ink = .red
+        fileprivate let sourceSize: CGSize
 
-        init(tool: Tool) {
+        init(tool: Tool, sourceSize: CGSize) {
             style = tool.styles[0]
+            self.sourceSize = sourceSize
         }
 
-        fileprivate var weightScale: CGFloat {
+        fileprivate var mosaicScale: CGFloat {
             let widths: [CGFloat] = [0.65, 1, 1.65]
             return widths[min(max(0, weight), widths.count - 1)]
         }
 
+        fileprivate var strokeScale: CGFloat {
+            let widths: [CGFloat] = [0.55, 1, 1.75]
+            return widths[min(max(0, weight), widths.count - 1)]
+        }
+
+        fileprivate var referenceLength: CGFloat {
+            let shortSide = min(sourceSize.width, sourceSize.height)
+            return min(max(sourceSize.width, sourceSize.height), 2 * shortSide)
+        }
+
+        // Clamp against source pixels before projecting into the preview or the export.
+        fileprivate func targetScale(in target: CGRect) -> CGFloat {
+            min(target.width / sourceSize.width, target.height / sourceSize.height)
+        }
+
         func textFont(in target: CGRect) -> NSFont {
-            let scales: [CGFloat] = [0.045, 0.060, 0.080, 0.104]
+            let scales: [CGFloat] = [0.015, 0.021, 0.029, 0.042]
             let scale = scales[min(max(0, weight), scales.count - 1)]
-            return .systemFont(ofSize: max(0.1, min(target.width, target.height) * scale), weight: .medium)
+            let textReference = min(max(referenceLength, 650), 2_300)
+            return .systemFont(ofSize: textReference * scale * targetScale(in: target), weight: .medium)
         }
 
         func textInsets(in target: CGRect) -> CGSize {
             let size = textFont(in: target).pointSize
             switch style {
-            case .labelText: return CGSize(width: size * 0.34, height: size * 0.19)
+            case .labelText: return CGSize(width: size * 0.28, height: size * 0.14)
             case .outlinedText: return CGSize(width: size * 0.09, height: size * 0.09)
             default: return .zero
             }
         }
 
         func textCornerRadius(in target: CGRect) -> CGFloat {
-            style == .labelText ? textFont(in: target).pointSize * 0.26 : 0
+            style == .labelText ? textFont(in: target).pointSize * 0.22 : 0
         }
 
         var textBackgroundColor: NSColor? {
@@ -253,13 +268,13 @@ struct PinnedAnnotation {
 
         let result: CGImage?
         if options.style == .blur {
-            let radius = max(2, unit * 0.018 * options.weightScale)
+            let radius = max(2, unit * 0.018 * options.mosaicScale)
             let blurred = CIImage(cgImage: original).clampedToExtent()
                 .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius])
             result = Self.blurContext.createCGImage(blurred, from: area)
         } else {
             let crop = CGRect(x: area.minX, y: height - area.maxY, width: area.width, height: area.height)
-            let pixelSize = max(3, (unit * 0.035 * options.weightScale).rounded())
+            let pixelSize = max(3, (unit * 0.035 * options.mosaicScale).rounded())
             let columns = max(1, Int((crop.width / pixelSize).rounded()))
             let rows = max(1, Int((crop.height / pixelSize).rounded()))
             if let fragment = original.cropping(to: crop),
@@ -339,8 +354,19 @@ struct PinnedAnnotation {
     }
 
     private func lineWidth(in target: CGRect) -> CGFloat {
-        let ratio: CGFloat = options.style == .highlighter ? 0.063 : 0.013
-        return min(target.width, target.height) * ratio * options.weightScale
+        let ratio: CGFloat = options.style == .highlighter ? 0.032 : 0.0042
+        let width = max(1.5, options.referenceLength * ratio * options.strokeScale)
+        return width * options.targetScale(in: target)
+    }
+
+    func hitsStroke(at point: CGPoint, in target: CGRect) -> Bool {
+        guard isDrawable, let path = vectorPath(in: target) else { return false }
+        let isFilled = options.style == .solidArrow
+        if isFilled, path.contains(point) { return true }
+        let hitSlop: CGFloat = 4
+        let width = 2 * hitSlop + (isFilled ? 0 : lineWidth(in: target))
+        return path.copy(strokingWithWidth: width, lineCap: .round, lineJoin: .round, miterLimit: 10)
+            .contains(point)
     }
 
     private func vectorPath(in target: CGRect) -> CGPath? {
@@ -353,7 +379,7 @@ struct PinnedAnnotation {
         case .rectangle, .dashedRectangle:
             path.addRect(rect)
         case .roundedRectangle:
-            let radius = min(rect.width, rect.height) * 0.21
+            let radius = min(min(rect.width, rect.height) * 0.125, 10 * options.targetScale(in: target))
             path.addRoundedRect(in: rect, cornerWidth: radius, cornerHeight: radius)
         case .ellipse:
             path.addEllipse(in: rect)
@@ -383,8 +409,9 @@ struct PinnedAnnotation {
         let distance = hypot(dx, dy)
         guard distance > 0 else { return }
         let width = lineWidth(in: target)
-        let head = min(distance * 0.48, max(width * 4.6, min(target.width, target.height) * 0.045))
-        let wing = head * 0.53
+        let minimumHead = 9 * options.targetScale(in: target)
+        let head = min(distance * 0.40, max(width * 4.6, minimumHead))
+        let wing = head * 0.49
 
         func position(back: CGFloat, across: CGFloat) -> CGPoint {
             CGPoint(x: end.x - (back * dx + across * dy) / distance,
@@ -392,8 +419,8 @@ struct PinnedAnnotation {
         }
 
         if options.style == .solidArrow {
-            let neck = min(wing * 0.60, width * 0.95)
-            let tail = min(wing * 0.31, width * 0.28)
+            let neck = min(wing * 0.60, width * 0.85)
+            let tail = min(wing * 0.31, width * 0.35)
             path.addLines(between: [
                 end, position(back: head, across: wing), position(back: head, across: neck),
                 position(back: distance, across: tail), position(back: distance, across: -tail),
@@ -406,20 +433,25 @@ struct PinnedAnnotation {
         }
     }
 
-    private func textGeometry(in target: CGRect) -> (bounds: CGRect, inset: CGSize, layout: TextLayout)? {
+    private func textGeometry(in target: CGRect) -> (bounds: CGRect, inset: CGSize, layout: TextLayout, scale: CGFloat)? {
         guard let origin = points.first else { return nil }
         let anchor = Self.project(origin, into: target)
-        let inset = options.textInsets(in: target)
-        let available = max(1, target.maxX - anchor.x)
-        let layout = options.textLayout(text, in: target, maximumWidth: available - inset.width * 2)
+        let scale = options.targetScale(in: target)
+        guard scale > 0 else { return nil }
+        // Layout once in source coordinates so TextKit rounds and wraps at the same width at every zoom.
+        let source = CGRect(origin: .zero, size: options.sourceSize)
+        let inset = options.textInsets(in: source)
+        let available = max(1, (1 - origin.x) * source.width)
+        let layout = options.textLayout(text, in: source, maximumWidth: available - inset.width * 2)
         let content = layout.size
-        let width = min(available, content.width + inset.width * 2)
-        let height = content.height + inset.height * 2
-        return (CGRect(x: anchor.x, y: anchor.y - height, width: width, height: height), inset, layout)
+        let width = min(available, content.width + inset.width * 2) * scale
+        let height = (content.height + inset.height * 2) * scale
+        return (CGRect(x: anchor.x, y: anchor.y - height, width: width, height: height),
+                CGSize(width: inset.width * scale, height: inset.height * scale), layout, scale)
     }
 
     private func drawText(in target: CGRect, context: CGContext) {
-        guard let (rect, inset, layout) = textGeometry(in: target) else { return }
+        guard let (rect, inset, layout, scale) = textGeometry(in: target) else { return }
         if let background = options.textBackgroundColor {
             let radius = min(options.textCornerRadius(in: target), min(rect.width, rect.height) / 2)
             context.setFillColor(background.cgColor)
@@ -431,7 +463,7 @@ struct PinnedAnnotation {
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
         context.translateBy(x: content.minX, y: content.maxY)
-        context.scaleBy(x: 1, y: -1)
+        context.scaleBy(x: scale, y: -scale)
         NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
         layout.draw(at: .zero)
     }

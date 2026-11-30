@@ -171,7 +171,7 @@ enum AIClient {
         let visionModel = settings.aiVisionModelName.trimmingCharacters(in: .whitespacesAndNewlines)
         let model = vision && !visionModel.isEmpty ? visionModel : defaultModel
         guard !model.isEmpty else { throw ClientError.missingModel }
-        guard let origin = credentialOrigin(endpoint), let key = try? AIKeychain.load(for: origin) else {
+        guard let key = try? AIKeychain.load(legacyOrigin: credentialOrigin(endpoint)) else {
             throw ClientError.credential
         }
 

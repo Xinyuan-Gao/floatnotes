@@ -297,7 +297,7 @@ final class PinnedImageToolbar: NSView {
             for (index, title) in weightTitles.enumerated() {
                 let button = weights[index]
                 button.title = title
-                button.weightDotDiameter = tool == .text || tool == .mosaic ? nil : [CGFloat(3), 6, 9][index]
+                button.weightDotDiameter = tool == .text || tool == .mosaic ? nil : [CGFloat(2.5), 4, 7][index]
                 button.toolTip = "\(weightLabel) · \(title)"
                 button.setAccessibilityLabel(button.toolTip)
                 button.updateSelection(index == options.weight)

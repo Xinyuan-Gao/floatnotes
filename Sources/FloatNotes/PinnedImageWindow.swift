@@ -224,9 +224,14 @@ final class PinnedImageView: NSView {
         layoutTextEditor(refreshStyle: true)
     }
 
+    private var imagePixelSize: CGSize {
+        guard let original else { return image.size }
+        return CGSize(width: original.width, height: original.height)
+    }
+
     private var imageRect: CGRect {
         let box = bounds.insetBy(dx: inset, dy: inset)
-        let size = image.size
+        let size = imagePixelSize
         guard size.width > 0, size.height > 0 else { return .zero }
         let scale = min(box.width / size.width, box.height / size.height)
         let width = size.width * scale
@@ -305,10 +310,7 @@ final class PinnedImageView: NSView {
         }
         guard target.contains(location) else { return }
         if selectedTool == .text {
-            // Keep an editable line inside the image even for clicks near the lower/right edges.
-            let anchor = CGPoint(x: min(location.x, target.maxX - min(80, target.width * 0.42)),
-                                 y: max(location.y, target.minY + min(40, target.height * 0.4)))
-            beginText(at: normalized(anchor, in: target), index: nil)
+            beginText(at: normalized(location, in: target), index: nil)
         } else {
             draft = PinnedAnnotation(tool: selectedTool, options: preferredOptions(for: selectedTool),
                                      points: [normalized(location, in: target)])
@@ -527,7 +529,7 @@ final class PinnedImageView: NSView {
     }
 
     private func preferredOptions(for tool: PinnedAnnotation.Tool) -> PinnedAnnotation.Options {
-        var options = PinnedAnnotation.Options(tool: tool)
+        var options = PinnedAnnotation.Options(tool: tool, sourceSize: imagePixelSize)
         let key = "pinnedAnnotationOptions.\(tool.rawValue)"
         let values = UserDefaults.standard.dictionary(forKey: key) ?? [:]
         if let index = values["style"] as? Int, tool.styles.indices.contains(index) {
@@ -596,7 +598,19 @@ final class PinnedImageView: NSView {
         container.autohidesScrollers = true
         container.documentView = editor
         let options = existing?.options ?? preferredOptions(for: .text)
-        textSession = TextSession(editor: editor, container: container, index: index, anchor: anchor, options: options)
+        let editAnchor: CGPoint
+        if index == nil {
+            // Keep the empty editor on-image when the user starts near an edge.
+            let target = imageRect
+            editor.apply(options: options, imageRect: target)
+            let size = editor.desiredSize(maxWidth: target.width, maxHeight: target.height)
+            let point = PinnedAnnotation.viewPoint(anchor, in: target)
+            editAnchor = normalized(CGPoint(x: min(point.x, target.maxX - size.width),
+                                           y: max(point.y, target.minY + size.height)), in: target)
+        } else {
+            editAnchor = anchor
+        }
+        textSession = TextSession(editor: editor, container: container, index: index, anchor: editAnchor, options: options)
         addSubview(container, positioned: .below, relativeTo: toolbar)
         layoutTextEditor(refreshStyle: true)
         window?.makeKey()
@@ -779,30 +793,32 @@ final class PinnedImageView: NSView {
     private func buildMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
-        func add(_ title: String, action: Selector, enabled: Bool = true) {
-            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        func add(_ title: String, symbol: String, action: Selector, key: String = "", enabled: Bool = true) {
+            let item = NSMenuItem(title: title, symbol: symbol, action: action, keyEquivalent: key)
             item.target = self
             item.isEnabled = enabled
             menu.addItem(item)
         }
         for tool in PinnedAnnotation.Tool.allCases {
-            let item = NSMenuItem(title: tool.title, action: #selector(chooseToolFromMenu(_:)), keyEquivalent: "")
+            let item = NSMenuItem(title: tool.title, symbol: tool.symbol, action: #selector(chooseToolFromMenu(_:)))
             item.tag = tool.rawValue
             item.state = activeTool == tool ? .on : .off
             item.target = self
             menu.addItem(item)
         }
-        add("撤销标注  ⌘Z", action: #selector(undoAnnotation), enabled: !history.isEmpty)
+        add("撤销标注", symbol: "arrow.uturn.backward", action: #selector(undoAnnotation), key: "z",
+            enabled: !history.isEmpty)
         menu.addItem(.separator())
-        add("识别文字并复制  ⌘T", action: #selector(recognizeAndCopy), enabled: !isWorking)
-        add("识别文字并存入笔记", action: #selector(recognizeAndAppend), enabled: !isWorking)
-        if Settings.shared.aiEnabled { add("✨ 问 AI", action: #selector(askAI)) }
-        add("存进笔记", action: #selector(insertInNote), enabled: !isWorking)
-        add("复制图片  ⌘C", action: #selector(copy(_:)))
-        add("存储为 PNG…  ⌘S", action: #selector(saveAction))
+        add("识别文字并复制", symbol: "text.viewfinder", action: #selector(recognizeAndCopy), key: "t",
+            enabled: !isWorking)
+        add("识别文字并存入笔记", symbol: "doc.text", action: #selector(recognizeAndAppend), enabled: !isWorking)
+        if Settings.shared.aiEnabled { add("问 AI", symbol: "sparkles", action: #selector(askAI)) }
+        add("存进笔记", symbol: "tray.and.arrow.down", action: #selector(insertInNote), enabled: !isWorking)
+        add("复制图片", symbol: "doc.on.doc", action: #selector(copy(_:)), key: "c")
+        add("存储为 PNG…", symbol: "square.and.arrow.down", action: #selector(saveAction), key: "s")
         menu.addItem(.separator())
-        add("关闭钉图  ⌘W / Esc", action: #selector(closeAction))
-        add("关闭全部固定图片", action: #selector(closeAllAction))
+        add("关闭钉图", symbol: "xmark", action: #selector(closeAction), key: "w")
+        add("关闭全部固定图片", symbol: "pin.slash", action: #selector(closeAllAction))
         return menu
     }
 

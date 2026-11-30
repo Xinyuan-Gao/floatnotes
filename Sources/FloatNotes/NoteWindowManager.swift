@@ -14,6 +14,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     private var savingBeforeQuit = false
     private(set) var isChangingNotesDirectory = false
     private var editorAIRequest = UUID()
+    private var nameDialog: NoteNameDialog?
 
     var onLog: ((String) -> Void)?
 
@@ -109,6 +110,9 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         panel.onAIRequest = { [weak self, weak panel] command, anchor in
             if let panel { self?.askAIAboutNote(command, in: panel, anchor: anchor) }
         }
+        panel.onRenameRequest = { [weak self, weak panel] in
+            if let panel { self?.promptRenameNote(panel.noteID, attachedTo: panel) }
+        }
         editor.setAIEnabled(Settings.shared.aiEnabled)
         panel.attachEditor(editor)
         applyAppearance(to: panel, editor: nil)
@@ -129,6 +133,58 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         // 建文件这件事已经收进 open() 里统一做了 ——
         // 之前只有这条路径建文件，启动自带的窗口不建，才出了「那个窗口存不住」的问题。
         open(NoteStore.shared.newNoteID())
+    }
+
+    /// 程序化创建指定名称的空笔记，返回可打开的笔记 ID。
+    func createNote(named name: String) throws -> String {
+        let store = NoteStore.shared
+        let id = try store.validatedRenameID(name)
+        guard !isChangingNotesDirectory, !savingBeforeQuit else { throw NoteStore.FileChangeError.busy(id) }
+        guard panels[id] == nil else { throw NoteStore.FileChangeError.exists(id) }
+        return try store.createEmptyNote(named: id)
+    }
+
+    func promptNewNote(attachedTo parent: NSWindow? = nil) {
+        presentNameDialog(title: "新建笔记", actionTitle: "创建",
+                          initialName: NoteStore.shared.newNoteID(), attachedTo: parent,
+                          submit: { name, respond in
+                              respond(Result { try self.createNote(named: name) })
+                          }, completion: { id in
+                              self.open(id)
+                          })
+    }
+
+    func promptRenameNote(_ id: String, attachedTo parent: NSWindow,
+                          completion: @escaping (String) -> Void = { _ in }) {
+        presentNameDialog(title: "重命名笔记", actionTitle: "重命名",
+                          initialName: id, attachedTo: parent,
+                          submit: { name, respond in
+                              self.renameNote(id, to: name, completion: respond)
+                          }, completion: completion)
+    }
+
+    private func presentNameDialog(title: String, actionTitle: String, initialName: String,
+                                   attachedTo parent: NSWindow?, submit: @escaping NoteNameDialog.Submit,
+                                   completion: @escaping (String) -> Void) {
+        if let nameDialog {
+            nameDialog.makeKeyAndOrderFront(nil)
+            return
+        }
+        guard !isChangingNotesDirectory, !savingBeforeQuit, parent?.attachedSheet == nil else { return }
+        let directory = NoteStore.shared.root
+        let dialog = NoteNameDialog(title: title, actionTitle: actionTitle, initialName: initialName) { name, respond in
+            guard NoteStore.shared.root == directory else {
+                respond(.failure(NoteStore.FileChangeError.directoryChanged))
+                return
+            }
+            submit(name, respond)
+        }
+        nameDialog = dialog
+        dialog.present(attachedTo: parent) { [weak self, weak dialog] in
+            let acceptedID = dialog?.acceptedID
+            self?.nameDialog = nil
+            if let acceptedID { completion(acceptedID) }
+        }
     }
 
     /// 启动时恢复上次会话
@@ -460,6 +516,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         NoteStore.shared.saveFrame(panel.frameForPersistence, for: id)
         panel.editorView?.detachFromNote()
         panel.onAIRequest = nil
+        panel.onRenameRequest = nil
         recentNoteIDs.removeAll { $0 == id }
         panels.removeValue(forKey: id)
     }
@@ -744,6 +801,152 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     func windowDidResize(_ notification: Notification) {
         guard let w = notification.object as? NotePanel else { return }
         NoteStore.shared.saveFrame(w.frameForPersistence, for: w.noteID)
+    }
+}
+
+private final class NoteNameDialog: NSPanel, NSTextFieldDelegate {
+    typealias Submit = (String, @escaping (Result<String, Error>) -> Void) -> Void
+
+    private static let width: CGFloat = 360
+    private static let baseHeight: CGFloat = 126
+    private static let inset: CGFloat = 20
+
+    private let field: NSTextField
+    private let warning = NSTextField(wrappingLabelWithString: "")
+    private let cancelButton = NSButton(title: "取消", target: nil, action: nil)
+    private let confirmButton: NSButton
+    private let submitName: Submit
+    private var hasFocusedField = false
+    private(set) var acceptedID: String?
+
+    init(title: String, actionTitle: String, initialName: String, submit: @escaping Submit) {
+        field = NSTextField(string: initialName)
+        confirmButton = NSButton(title: actionTitle, target: nil, action: nil)
+        submitName = submit
+        super.init(contentRect: NSRect(x: 0, y: 0, width: Self.width, height: Self.baseHeight),
+                   styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+        self.title = title
+        titleVisibility = .hidden
+        titlebarAppearsTransparent = true
+        isReleasedWhenClosed = false
+        sharingType = Settings.shared.windowSharingType
+        setAccessibilityIdentifier("FloatNotesNoteNameDialog")
+
+        let heading = NSTextField(labelWithString: title)
+        heading.font = .boldSystemFont(ofSize: 15)
+        field.placeholderString = "笔记名称"
+        field.setAccessibilityLabel("笔记名称")
+        field.setAccessibilityIdentifier("FloatNotesNoteName")
+        field.delegate = self
+        initialFirstResponder = field
+
+        warning.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        warning.textColor = .systemRed
+        warning.preferredMaxLayoutWidth = Self.width - 2 * Self.inset
+        warning.isHidden = true
+
+        cancelButton.target = self
+        cancelButton.action = #selector(cancelDraft)
+        cancelButton.keyEquivalent = "\u{1b}"
+        cancelButton.keyEquivalentModifierMask = []
+        confirmButton.target = self
+        confirmButton.action = #selector(submitDraft)
+        confirmButton.keyEquivalent = "\r"
+        confirmButton.keyEquivalentModifierMask = []
+        defaultButtonCell = confirmButton.cell as? NSButtonCell
+        let buttons = NSStackView(views: [cancelButton, confirmButton])
+        buttons.spacing = 8
+
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: Self.width, height: Self.baseHeight))
+        contentView = content
+        for child in [heading, field, warning, buttons] {
+            child.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(child)
+        }
+        NSLayoutConstraint.activate([
+            heading.topAnchor.constraint(equalTo: content.topAnchor, constant: 18),
+            heading.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: Self.inset),
+            field.topAnchor.constraint(equalTo: heading.bottomAnchor, constant: 8),
+            field.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
+            field.trailingAnchor.constraint(equalTo: buttons.trailingAnchor),
+            warning.topAnchor.constraint(equalTo: field.bottomAnchor, constant: 8),
+            warning.leadingAnchor.constraint(equalTo: field.leadingAnchor),
+            warning.trailingAnchor.constraint(equalTo: field.trailingAnchor),
+            buttons.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -Self.inset),
+            buttons.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -14),
+        ])
+    }
+
+    func present(attachedTo parent: NSWindow?, completion: @escaping () -> Void) {
+        NSApp.activate(ignoringOtherApps: true)
+        if let parent {
+            parent.beginSheet(self) { _ in completion() }
+        } else {
+            level = NSWindow.Level(rawValue: max(NSWindow.Level.modalPanel.rawValue,
+                                                Settings.shared.panelLevel.level.rawValue))
+            collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+            center()
+            NSApp.runModal(for: self)
+            orderOut(nil)
+            completion()
+        }
+    }
+
+    override func becomeKey() {
+        super.becomeKey()
+        guard !hasFocusedField else { return }
+        hasFocusedField = true
+        field.selectText(nil)
+    }
+
+    // 输入框结束编辑也可能发送 target/action。只响应明确的键盘命令。
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        switch commandSelector {
+        case #selector(NSResponder.insertNewline(_:)):
+            submitDraft()
+        case #selector(NSResponder.cancelOperation(_:)):
+            cancelDraft()
+        default:
+            return false
+        }
+        return true
+    }
+
+    override func cancelOperation(_ sender: Any?) { cancelDraft() }
+
+    @objc private func cancelDraft() {
+        guard cancelButton.isEnabled else { return }
+        dismiss()
+    }
+
+    @objc private func submitDraft() {
+        guard confirmButton.isEnabled else { return }
+        let draft = field.currentEditor()?.string ?? field.stringValue
+        confirmButton.isEnabled = false
+        cancelButton.isEnabled = false
+        submitName(draft) { result in
+            switch result {
+            case .success(let id):
+                self.acceptedID = id
+                self.dismiss()
+            case .failure(let error):
+                self.confirmButton.isEnabled = true
+                self.cancelButton.isEnabled = true
+                self.warning.stringValue = error.localizedDescription
+                self.warning.isHidden = false
+                let height = self.warning.fittingSize.height
+                self.setContentSize(NSSize(width: Self.width, height: Self.baseHeight + height + 8))
+                self.field.selectText(nil)
+            }
+        }
+    }
+
+    private func dismiss() {
+        if let parent = sheetParent {
+            parent.endSheet(self)
+        } else {
+            NSApp.stopModal()
+        }
     }
 }
 

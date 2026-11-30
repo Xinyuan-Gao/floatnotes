@@ -62,9 +62,9 @@ final class PinnedTextEditor: NSTextView {
         let sample = string.isEmpty || string.last?.isNewline == true ? string + " " : string
         let contentWidth = max(1, maxWidth - inset.width * 2)
         let measured = options.textContentSize(sample, in: imageRect, maximumWidth: contentWidth)
-        let minWidth = font.pointSize * 2.6 + inset.width * 2
+        let minWidth = string.isEmpty ? font.pointSize * 1.6 : 0
         let lineHeight = layoutManager?.defaultLineHeight(for: font) ?? font.pointSize
-        let width = ceil(max(minWidth, measured.width + inset.width * 2 + 1))
+        let width = ceil(max(minWidth, measured.width + 1) + inset.width * 2)
         let height = ceil(max(lineHeight, measured.height) + inset.height * 2)
         return CGSize(width: min(width, maxWidth), height: min(height, maxHeight))
     }

@@ -6,22 +6,36 @@ enum AIKeychain {
         var errorDescription: String? { "无法读取或保存 API Key，请检查钥匙串访问权限。" }
     }
 
+    private static let activeAccount = "active"
     private static let testFilePath = ProcessInfo.processInfo.environment["FLOATNOTES_AI_KEYCHAIN_TEST_FILE"]
-    private static let testFileLock = NSLock()
+    private static let lock = NSLock()
     private static let service = (Bundle.main.bundleIdentifier ?? "com.xy.floatnotes") + ".ai"
 
-    static func load(for origin: String) throws -> String {
-        if let testFilePath {
-            return try testFileLock.withLock {
-                try testCredentials(at: testFileURL(testFilePath))[origin] ?? ""
-            }
+    static func load(legacyOrigin: String?) throws -> String {
+        try lock.withLock {
+            // 已保存的空值表示用户主动清空，避免再次迁回旧版凭据。
+            if let active = try load(account: activeAccount) { return active }
+            guard let legacyOrigin, let key = try load(account: legacyOrigin), !key.isEmpty else { return "" }
+            try save(key, account: activeAccount)
+            return key
         }
-        var query = item(for: origin)
+    }
+
+    static func save(_ value: String) throws {
+        let key = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        try lock.withLock { try save(key, account: activeAccount) }
+    }
+
+    private static func load(account: String) throws -> String? {
+        if let testFilePath {
+            return try testCredentials(at: testFileURL(testFilePath))[account]
+        }
+        var query = item(for: account)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound { return "" }
+        if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = result as? Data,
               let key = String(data: data, encoding: .utf8) else {
             throw CredentialError()
@@ -29,27 +43,19 @@ enum AIKeychain {
         return key
     }
 
-    static func save(_ value: String, for origin: String) throws {
-        let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func save(_ value: String, account: String) throws {
         if let testFilePath {
-            try testFileLock.withLock {
-                let url = try testFileURL(testFilePath)
-                var credentials = try testCredentials(at: url)
-                credentials[origin] = value.isEmpty ? nil : value
-                do {
-                    try JSONEncoder().encode(credentials).write(to: url, options: .atomic)
-                    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-                } catch { throw CredentialError() }
-            }
+            let url = try testFileURL(testFilePath)
+            var credentials = try testCredentials(at: url)
+            credentials[account] = value
+            do {
+                try JSONEncoder().encode(credentials).write(to: url, options: .atomic)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            } catch { throw CredentialError() }
             return
         }
 
-        let query = item(for: origin)
-        if value.isEmpty {
-            let status = SecItemDelete(query as CFDictionary)
-            guard status == errSecSuccess || status == errSecItemNotFound else { throw CredentialError() }
-            return
-        }
+        let query = item(for: account)
         let data = Data(value.utf8)
         let update = [kSecValueData as String: data]
         let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
@@ -62,11 +68,10 @@ enum AIKeychain {
         }
     }
 
-    private static func item(for origin: String) -> [String: Any] {
-        // 按协议、主机和端口独立存放，切换服务商时不会跨地址使用凭据。
+    private static func item(for account: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: service,
-         kSecAttrAccount as String: origin]
+         kSecAttrAccount as String: account]
     }
 
     private static func testFileURL(_ path: String) throws -> URL {

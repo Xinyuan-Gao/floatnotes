@@ -75,6 +75,7 @@ private final class NoteLibraryModel: ObservableObject {
 private struct NoteLibraryView: View {
     @ObservedObject var model: NoteLibraryModel
     let openToday: () -> Void
+    let create: () -> Void
     let rename: (String) -> Void
     let reveal: (String) -> Void
     let delete: (String) -> Void
@@ -171,9 +172,7 @@ private struct NoteLibraryView: View {
             }
             .fixedSize()
 
-            Button {
-                NoteWindowManager.shared.newNote()
-            } label: {
+            Button(action: create) {
                 Label("新建笔记", systemImage: "plus")
             }
             .buttonStyle(.borderedProminent)
@@ -316,6 +315,10 @@ final class NoteLibraryWindow {
         let view = NoteLibraryView(
             model: model,
             openToday: { [weak self] in self?.openToday?() },
+            create: { [weak self] in
+                guard let window = self?.window else { return }
+                NoteWindowManager.shared.promptNewNote(attachedTo: window)
+            },
             rename: { [weak self] id in self?.beginRename(id) },
             reveal: { id in
                 guard NoteStore.shared.flushPendingWrite(for: id) else { return }
@@ -338,30 +341,9 @@ final class NoteLibraryWindow {
 
     private func beginRename(_ id: String) {
         guard let window else { return }
-        let directory = NoteStore.shared.root
-        let alert = NSAlert()
-        alert.messageText = "重命名笔记"
-        alert.informativeText = "输入「\(id)」的新名称。"
-        alert.addButton(withTitle: "重命名")
-        alert.addButton(withTitle: "取消")
-        let field = NSTextField(string: id)
-        field.frame = NSRect(x: 0, y: 0, width: 260, height: 24)
-        field.placeholderString = "笔记名称"
-        field.setAccessibilityLabel("笔记名称")
-        alert.accessoryView = field
-        alert.window.initialFirstResponder = field
-
-        alert.beginSheetModal(for: window) { [weak self] response in
-            guard response == .alertFirstButtonReturn, NoteStore.shared.root == directory else { return }
-            NoteWindowManager.shared.renameNote(id, to: field.stringValue) { result in
-                switch result {
-                case .success(let newID):
-                    self?.model.selection = newID
-                    self?.reloadNotes()
-                case .failure(let error):
-                    self?.showError(error, title: "无法重命名笔记")
-                }
-            }
+        NoteWindowManager.shared.promptRenameNote(id, attachedTo: window) { [weak self] newID in
+            self?.model.selection = newID
+            self?.reloadNotes()
         }
     }
 

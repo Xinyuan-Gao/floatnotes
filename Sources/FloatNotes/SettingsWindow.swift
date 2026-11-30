@@ -65,7 +65,7 @@ final class SettingsModel: ObservableObject {
     @Published var aiEnabled: Bool {
         didSet {
             Settings.shared.aiEnabled = aiEnabled
-            if aiEnabled { refreshAIKey() } else { resetAIConnectionTest() }
+            if aiEnabled { loadAIKeyIfNeeded() } else { resetAIConnectionTest() }
         }
     }
     @Published private(set) var aiPreset: AIProviderPreset
@@ -73,7 +73,6 @@ final class SettingsModel: ObservableObject {
         didSet {
             Settings.shared.aiBaseURL = aiBaseURL
             markCustomAIPreset()
-            refreshAIKey()
             resetAIConnectionTest()
         }
     }
@@ -89,20 +88,21 @@ final class SettingsModel: ObservableObject {
     }
     @Published var aiAPIKey = "" {
         didSet {
-            guard !isLoadingAIKey, let aiKeyOrigin else { return }
+            guard !isLoadingAIKey else { return }
+            hasLoadedAIKey = true
             do {
-                try AIKeychain.save(aiAPIKey, for: aiKeyOrigin)
+                try AIKeychain.save(aiAPIKey)
                 aiKeyError = nil
             } catch { aiKeyError = error.localizedDescription }
             resetAIConnectionTest()
         }
     }
-    @Published private(set) var aiKeyOrigin: String?
     @Published private(set) var aiKeyError: String?
     @Published private(set) var aiTestState = AITestState.idle
 
     private var isApplyingAIPreset = false
     private var isLoadingAIKey = false
+    private var hasLoadedAIKey = false
     private var aiTest: Task<Void, Never>?
 
     @Published var launchAtLoginNote: String = LaunchAtLogin.statusDescription
@@ -128,7 +128,7 @@ final class SettingsModel: ObservableObject {
         aiBaseURL = s.aiBaseURL
         aiModelName = s.aiModelName
         aiVisionModelName = s.aiVisionModelName
-        if aiEnabled { refreshAIKey() }
+        if aiEnabled { loadAIKeyIfNeeded() }
     }
 
     func applyAIPreset(_ selected: AIProviderPreset) {
@@ -146,17 +146,16 @@ final class SettingsModel: ObservableObject {
         applyAIPreset(.custom)
     }
 
-    private func refreshAIKey() {
-        let origin = AIClient.credentialOrigin(for: aiBaseURL)
-        guard origin != aiKeyOrigin else { return }
-        aiKeyOrigin = origin
+    private func loadAIKeyIfNeeded() {
+        guard !hasLoadedAIKey else { return }
         isLoadingAIKey = true
         defer { isLoadingAIKey = false }
         do {
-            aiAPIKey = try origin.map { try AIKeychain.load(for: $0) } ?? ""
+            let legacyOrigin = AIClient.credentialOrigin(for: aiBaseURL)
+            aiAPIKey = try AIKeychain.load(legacyOrigin: legacyOrigin)
+            hasLoadedAIKey = true
             aiKeyError = nil
         } catch {
-            aiAPIKey = ""
             aiKeyError = error.localizedDescription
         }
     }
@@ -416,7 +415,6 @@ struct SettingsView: View {
                         .accessibilityLabel(showAPIKey ? "隐藏 API Key" : "显示 API Key")
                         .help(showAPIKey ? "隐藏 API Key" : "显示 API Key")
                     }
-                    .disabled(model.aiKeyOrigin == nil)
                 }
                 if let error = model.aiKeyError {
                     Label(error, systemImage: "exclamationmark.circle")

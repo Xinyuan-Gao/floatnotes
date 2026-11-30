@@ -36,12 +36,7 @@ extension PinnedAnnotation {
         case .rectangle, .mosaic, .text:
             return box.contains(point)
         case .arrow, .highlighter:
-            let unit = min(target.width, target.height)
-            let tolerance = max(7, unit * (tool == .arrow ? 0.035 : 0.052))
-            return zip(points, points.dropFirst()).contains { first, last in
-                Self.distance(point, toSegmentFrom: Self.viewPoint(first, in: target),
-                              to: Self.viewPoint(last, in: target)) <= tolerance
-            }
+            return hitsStroke(at: point, in: target)
         }
     }
 
@@ -96,14 +91,5 @@ extension PinnedAnnotation {
     private static func clamped(_ value: CGFloat, between lower: CGFloat, and upper: CGFloat) -> CGFloat {
         guard lower <= upper else { return 0 }
         return min(max(value, lower), upper)
-    }
-
-    private static func distance(_ point: CGPoint, toSegmentFrom start: CGPoint, to end: CGPoint) -> CGFloat {
-        let dx = end.x - start.x, dy = end.y - start.y
-        let lengthSquared = dx * dx + dy * dy
-        guard lengthSquared > 0 else { return hypot(point.x - start.x, point.y - start.y) }
-        let t = clamped(((point.x - start.x) * dx + (point.y - start.y) * dy) / lengthSquared,
-                        between: 0, and: 1)
-        return hypot(point.x - start.x - t * dx, point.y - start.y - t * dy)
     }
 }
