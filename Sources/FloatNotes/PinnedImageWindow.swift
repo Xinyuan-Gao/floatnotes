@@ -26,7 +26,8 @@ final class PinnedImagePanel: NSPanel {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
-        isMovableByWindowBackground = true     // 拖图片本体即可移动
+        // 由内容视图在空白处发起原生拖动，以便既能拖窗口也能在浏览态点选标注。
+        isMovableByWindowBackground = false
         isReleasedWhenClosed = false
         minSize = NSSize(width: 90, height: 60)
         animationBehavior = .utilityWindow
@@ -53,6 +54,11 @@ final class PinnedImagePanel: NSPanel {
         if let view = contentView as? PinnedImageView, view.performKeyEquivalent(with: event) { return true }
         return super.performKeyEquivalent(with: event)
     }
+
+    override func close() {
+        (contentView as? PinnedImageView)?.discardTextEdit()
+        super.close()
+    }
 }
 
 /// 图片本体。按比例缩放填满窗口，外面留一点边当相框。
@@ -67,12 +73,39 @@ final class PinnedImageView: NSView {
     private var closeButton: NSButton?
     private var toolbar: PinnedImageToolbar?
     private var selectedTool: PinnedAnnotation.Tool?
-    private var ink: PinnedAnnotation.Ink = .red
     private var annotations: [PinnedAnnotation] = []
+    private var selectedIndex: Int?
     private var draft: PinnedAnnotation?
+    private var editDrag: EditDrag?
+    private var textSession: TextSession?
+    private var history: [UndoStep] = []
     private var isWorking = false
     private var hovering = false
     private var hoverArea: NSTrackingArea?
+    private var textClickMonitor: Any?
+    private var externalTextClickMonitor: Any?
+
+    private struct EditDrag {
+        let index: Int
+        let before: PinnedAnnotation
+        let start: CGPoint
+        let handle: (kind: PinnedAnnotationHandle, point: CGPoint)?
+        var hasMoved = false
+    }
+
+    private struct TextSession {
+        let editor: PinnedTextEditor
+        let container: NSScrollView
+        let index: Int?
+        let anchor: CGPoint
+        var options: PinnedAnnotation.Options
+    }
+
+    private enum UndoStep {
+        case remove(Int)
+        case insert(Int, PinnedAnnotation)
+        case replace(Int, PinnedAnnotation)
+    }
 
     init(image: NSImage, frame: NSRect, original: CGImage? = nil) {
         self.image = image
@@ -84,7 +117,14 @@ final class PinnedImageView: NSView {
         wantsLayer = true
         layerContentsRedrawPolicy = .duringViewResize
         setupCloseButton()
-        let toolbar = PinnedImageToolbar(target: self)
+        let toolbar = PinnedImageToolbar()
+        toolbar.onTool = { [weak self] tool in self?.chooseTool(tool) }
+        toolbar.onOptions = { [weak self] options in self?.applyOptions(options) }
+        toolbar.onUndo = { [weak self] in self?.undoAnnotation() }
+        toolbar.onOCR = { [weak self] in self?.recognizeAndCopy() }
+        toolbar.onInsert = { [weak self] in self?.insertInNote() }
+        toolbar.onCopy = { [weak self] in self?.copy(nil) }
+        toolbar.onOverflow = { [weak self] button in self?.showActions(button) }
         toolbar.isHidden = true
         addSubview(toolbar)
         self.toolbar = toolbar
@@ -142,7 +182,7 @@ final class PinnedImageView: NSView {
     private func setHovering(_ hovering: Bool) {
         self.hovering = hovering
         closeButton?.isHidden = !hovering
-        toolbar?.isHidden = !hovering || draft != nil
+        updateToolbarVisibility()
     }
 
     /// 自检用：✕ 按钮现在是否露着
@@ -153,18 +193,14 @@ final class PinnedImageView: NSView {
     func simulateHover(_ hovering: Bool) { setHovering(hovering) }
 
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 {
-            cancelOrClose()
-            return
-        }
+        if handleEditingKey(event) { return }
         super.keyDown(with: event)
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if event.keyCode == 53 {
-            cancelOrClose()
-            return true
-        }
+        // The first responder and standard Edit menu own all text commands.
+        guard textSession == nil else { return false }
+        if handleEditingKey(event) { return true }
         let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
         guard modifiers == .command else { return false }
         switch event.charactersIgnoringModifiers?.lowercased() {
@@ -179,11 +215,12 @@ final class PinnedImageView: NSView {
 
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override var mouseDownCanMoveWindow: Bool { selectedTool == nil }
+    override var mouseDownCanMoveWindow: Bool { selectedTool == nil && selectedIndex == nil && textSession == nil }
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         toolbar?.layout(in: bounds)
+        layoutTextEditor(refreshStyle: true)
     }
 
     private var imageRect: CGRect {
@@ -215,8 +252,13 @@ final class PinnedImageView: NSView {
             } else {
                 image.draw(in: target)
             }
-            for annotation in annotations { annotation.draw(in: target, context: ctx) }
+            for (index, annotation) in annotations.enumerated() where index != textSession?.index {
+                annotation.draw(in: target, context: ctx)
+            }
             draft?.draw(in: target, context: ctx)
+            if let selectedIndex, textSession == nil {
+                drawSelection(annotations[selectedIndex], in: target, context: ctx)
+            }
         }
         ctx.restoreGState()
 
@@ -230,27 +272,104 @@ final class PinnedImageView: NSView {
     // MARK: 标注
 
     override func mouseDown(with event: NSEvent) {
-        guard let selectedTool else { super.mouseDown(with: event); return }
+        if textSession != nil {
+            finishText(commit: true)
+            return
+        }
         let location = convert(event.locationInWindow, from: nil)
         let target = imageRect
-        guard target.contains(location) else { return }
         window?.makeFirstResponder(self)
-        draft = PinnedAnnotation(tool: selectedTool, color: ink, points: [normalized(location, in: target)])
-        toolbar?.isHidden = true
+
+        if let index = selectedIndex, let handle = annotations[index].selectionHandles(in: target)
+            .first(where: { hypot($0.point.x - location.x, $0.point.y - location.y) <= 7 }) {
+            beginEditingDrag(index, point: location, handle: handle)
+            return
+        }
+        if target.contains(location), let index = annotations.indices.reversed()
+            .first(where: { annotations[$0].hitForSelection(location, in: target) }) {
+            setSelection(index)
+            if event.clickCount >= 2, annotations[index].tool == .text, let anchor = annotations[index].points.first {
+                beginText(at: anchor, index: index)
+            } else {
+                beginEditingDrag(index, point: location, handle: nil)
+            }
+            return
+        }
+
+        let hadSelection = selectedIndex != nil
+        setSelection(nil)
+        guard let selectedTool else {
+            if !hadSelection { window?.performDrag(with: event) }
+            return
+        }
+        guard target.contains(location) else { return }
+        if selectedTool == .text {
+            // Keep an editable line inside the image even for clicks near the lower/right edges.
+            let anchor = CGPoint(x: min(location.x, target.maxX - min(80, target.width * 0.42)),
+                                 y: max(location.y, target.minY + min(40, target.height * 0.4)))
+            beginText(at: normalized(anchor, in: target), index: nil)
+        } else {
+            draft = PinnedAnnotation(tool: selectedTool, options: preferredOptions(for: selectedTool),
+                                     points: [normalized(location, in: target)])
+            updateToolbarVisibility()
+        }
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard draft != nil else { super.mouseDragged(with: event); return }
-        extendDraft(with: event)
+        if editDrag != nil {
+            updateEditingDrag(with: event)
+        } else if draft != nil {
+            extendDraft(with: event)
+        } else {
+            super.mouseDragged(with: event)
+        }
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard draft != nil else { super.mouseUp(with: event); return }
-        extendDraft(with: event)
-        if let draft, draft.isDrawable { annotations.append(draft) }
-        draft = nil
-        toolbar?.isHidden = !hovering
+        if let started = editDrag {
+            if started.hasMoved { updateEditingDrag(with: event) }
+            if let drag = editDrag, drag.hasMoved,
+               annotations[drag.index].points != drag.before.points {
+                remember(.replace(drag.index, undoValue(of: drag.before)))
+            }
+            editDrag = nil
+        } else if draft != nil {
+            extendDraft(with: event)
+            if let draft, draft.isDrawable { addAnnotation(draft) }
+            draft = nil
+        } else {
+            super.mouseUp(with: event)
+            return
+        }
+        updateToolbarVisibility()
         updateToolbar()
+        needsDisplay = true
+    }
+
+    private func beginEditingDrag(_ index: Int, point: CGPoint,
+                                  handle: (kind: PinnedAnnotationHandle, point: CGPoint)?) {
+        editDrag = EditDrag(index: index, before: annotations[index], start: point, handle: handle)
+    }
+
+    private func updateEditingDrag(with event: NSEvent) {
+        let target = imageRect
+        guard var drag = editDrag, !target.isEmpty else { return }
+        let location = convert(event.locationInWindow, from: nil)
+        let dx = location.x - drag.start.x, dy = location.y - drag.start.y
+        guard drag.hasMoved || hypot(dx, dy) >= 2 else { return }
+        drag.hasMoved = true
+        editDrag = drag
+        var annotation: PinnedAnnotation
+        if let handle = drag.handle {
+            let adjusted = normalized(CGPoint(x: handle.point.x + dx, y: handle.point.y + dy), in: target)
+            annotation = drag.before.resizing(handle.kind, to: adjusted, in: target)
+        } else {
+            annotation = drag.before.moving(by: CGPoint(x: dx / target.width, y: dy / target.height), in: target)
+        }
+        guard annotation.points != annotations[drag.index].points else { return }
+        if let original { annotation.prepareMosaic(from: original) }
+        annotations[drag.index] = annotation
+        updateToolbarVisibility()
         needsDisplay = true
     }
 
@@ -268,54 +387,287 @@ final class PinnedImageView: NSView {
                 y: min(1, max(0, (point.y - target.minY) / target.height)))
     }
 
-    @objc fileprivate func chooseTool(_ sender: NSControl) {
-        guard let tool = PinnedAnnotation.Tool(rawValue: sender.tag), original != nil else { return }
-        setTool(selectedTool == tool ? nil : tool)
+    private var activeTool: PinnedAnnotation.Tool? {
+        if textSession != nil { return .text }
+        if let selectedIndex { return annotations[selectedIndex].tool }
+        return selectedTool
+    }
+
+    private func chooseTool(_ tool: PinnedAnnotation.Tool) {
+        guard original != nil else { return }
+        if let editor = textSession?.editor, tool == .text {
+            window?.makeFirstResponder(editor)
+            return
+        }
+        finishText(commit: true)
+        setTool(activeTool == tool ? nil : tool)
     }
 
     @objc private func chooseToolFromMenu(_ sender: NSMenuItem) {
-        guard let tool = PinnedAnnotation.Tool(rawValue: sender.tag), original != nil else { return }
-        setTool(selectedTool == tool ? nil : tool)
+        guard let tool = PinnedAnnotation.Tool(rawValue: sender.tag) else { return }
+        chooseTool(tool)
     }
 
     private func setTool(_ tool: PinnedAnnotation.Tool?) {
+        cancelPointerGesture()
         selectedTool = tool
-        draft = nil
-        window?.isMovableByWindowBackground = tool == nil
-        window?.invalidateCursorRects(for: self)
+        setSelection(nil)
         window?.makeFirstResponder(self)
-        toolbar?.isHidden = !hovering
-        updateToolbar()
-        needsDisplay = true
+        updateToolbarVisibility()
     }
 
     func cancelOrClose() {
-        if selectedTool != nil {
+        cancelPointerGesture()
+        if textSession?.editor.hasMarkedText() == true {
+            return
+        } else if textSession != nil {
+            finishText(commit: false)
+        } else if selectedIndex != nil {
+            setSelection(nil)
+        } else if selectedTool != nil {
             setTool(nil)
         } else {
             onClose?()
         }
     }
 
-    @objc fileprivate func cycleInk() {
-        ink = ink.next
-        updateToolbar()
-    }
-
-    @objc fileprivate func undoAnnotation() {
-        guard !annotations.isEmpty else { return }
-        annotations.removeLast()
+    private func setSelection(_ index: Int?) {
+        selectedIndex = index
+        window?.invalidateCursorRects(for: self)
         updateToolbar()
         needsDisplay = true
     }
 
+    private func handleEditingKey(_ event: NSEvent) -> Bool {
+        guard textSession == nil, event.type == .keyDown,
+              event.modifierFlags.intersection([.command, .shift, .option, .control]).isEmpty else { return false }
+        switch event.keyCode {
+        case 53:
+            cancelOrClose()
+            return true
+        case 51, 117:
+            guard let selectedIndex else { return false }
+            cancelPointerGesture()
+            remember(.insert(selectedIndex, undoValue(of: annotations.remove(at: selectedIndex))))
+            setSelection(nil)
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func cancelPointerGesture() {
+        guard editDrag != nil || draft != nil else { return }
+        if let drag = editDrag { annotations[drag.index] = drag.before }
+        editDrag = nil
+        draft = nil
+        updateToolbarVisibility()
+        needsDisplay = true
+    }
+
+    private func remember(_ step: UndoStep) {
+        if history.count == 60 { history.removeFirst() }
+        history.append(step)
+    }
+
+    private func undoValue(of value: PinnedAnnotation) -> PinnedAnnotation {
+        PinnedAnnotation(tool: value.tool, options: value.options, points: value.points, text: value.text)
+    }
+
+    private func addAnnotation(_ value: PinnedAnnotation) {
+        remember(.remove(annotations.count))
+        annotations.append(value)
+    }
+
+    @objc private func undoAnnotation() {
+        if let editor = textSession?.editor {
+            editor.undoManager?.undo()
+            return
+        }
+        cancelPointerGesture()
+        guard let step = history.popLast() else { return }
+        switch step {
+        case .remove(let index):
+            annotations.remove(at: index)
+            setSelection(nil)
+        case .insert(let index, var value):
+            if let original { value.prepareMosaic(from: original) }
+            annotations.insert(value, at: index)
+            setSelection(index)
+        case .replace(let index, var value):
+            if let original { value.prepareMosaic(from: original) }
+            annotations[index] = value
+            setSelection(index)
+        }
+    }
+
+    private func drawSelection(_ annotation: PinnedAnnotation, in target: CGRect, context: CGContext) {
+        let handles = annotation.selectionHandles(in: target)
+        let accent = NSColor.systemBlue
+        context.saveGState()
+        context.setStrokeColor(accent.withAlphaComponent(0.8).cgColor)
+        context.setLineWidth(1.2)
+        if annotation.tool == .arrow, handles.count == 2 {
+            context.move(to: handles[0].point)
+            context.addLine(to: handles[1].point)
+            context.strokePath()
+        } else {
+            context.stroke(annotation.bounds(in: target).insetBy(dx: -1.5, dy: -1.5))
+        }
+        context.setFillColor(NSColor.white.cgColor)
+        context.setStrokeColor(accent.cgColor)
+        for handle in handles {
+            let square = CGRect(x: handle.point.x - 3.25, y: handle.point.y - 3.25, width: 6.5, height: 6.5)
+            let path = CGPath(roundedRect: square, cornerWidth: 1.5, cornerHeight: 1.5, transform: nil)
+            context.addPath(path)
+            context.drawPath(using: .fillStroke)
+        }
+        context.restoreGState()
+    }
+
+    private func preferredOptions(for tool: PinnedAnnotation.Tool) -> PinnedAnnotation.Options {
+        var options = PinnedAnnotation.Options(tool: tool)
+        let key = "pinnedAnnotationOptions.\(tool.rawValue)"
+        let values = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+        if let index = values["style"] as? Int, tool.styles.indices.contains(index) {
+            options.style = tool.styles[index]
+        }
+        if let weight = values["weight"] as? Int, (0..<(tool == .text ? 4 : 3)).contains(weight) {
+            options.weight = weight
+        }
+        if let index = values["ink"] as? Int, let ink = PinnedAnnotation.Ink(rawValue: index) { options.ink = ink }
+        return options
+    }
+
+    private func applyOptions(_ options: PinnedAnnotation.Options) {
+        guard let tool = activeTool, let style = tool.styles.firstIndex(of: options.style) else { return }
+        UserDefaults.standard.set(["style": style, "weight": options.weight, "ink": options.ink.rawValue],
+                                  forKey: "pinnedAnnotationOptions.\(tool.rawValue)")
+        if let editor = textSession?.editor {
+            textSession?.options = options
+            layoutTextEditor(refreshStyle: true)
+            window?.makeFirstResponder(editor)
+        } else if let selectedIndex, annotations[selectedIndex].options != options {
+            remember(.replace(selectedIndex, undoValue(of: annotations[selectedIndex])))
+            annotations[selectedIndex].options = options
+            if let original { annotations[selectedIndex].prepareMosaic(from: original) }
+            needsDisplay = true
+        }
+        updateToolbar()
+    }
+
     override func resetCursorRects() {
         super.resetCursorRects()
-        addCursorRect(bounds, cursor: selectedTool == nil ? .openHand : .crosshair)
+        let cursor: NSCursor = selectedTool == .text ? .iBeam : (selectedTool == nil ? .openHand : .crosshair)
+        addCursorRect(bounds, cursor: cursor)
     }
 
     private func updateToolbar() {
-        toolbar?.update(tool: selectedTool, ink: ink, canUndo: !annotations.isEmpty, isWorking: isWorking)
+        let options = textSession?.options ?? selectedIndex.map { annotations[$0].options }
+            ?? activeTool.map { preferredOptions(for: $0) }
+        let canUndo = textSession.map { $0.editor.undoManager?.canUndo == true } ?? !history.isEmpty
+        toolbar?.update(tool: activeTool, options: options, canUndo: canUndo, isWorking: isWorking)
+    }
+
+    private func updateToolbarVisibility() {
+        toolbar?.isHidden = !(hovering || textSession != nil) || draft != nil || editDrag?.hasMoved == true
+    }
+
+    // MARK: 原位文字
+
+    private func beginText(at anchor: CGPoint, index: Int?) {
+        let existing = index.map { annotations[$0] }
+        let editor = PinnedTextEditor(text: existing?.text ?? "")
+        editor.setAccessibilityLabel("文字标注输入")
+        editor.onCommit = { [weak self] in self?.finishText(commit: true) }
+        editor.onCancel = { [weak self] in self?.finishText(commit: false) }
+        editor.onTextChange = { [weak self] in
+            self?.layoutTextEditor()
+            self?.updateToolbar()
+        }
+
+        let container = NSScrollView()
+        container.borderType = .noBorder
+        container.drawsBackground = false
+        container.hasVerticalScroller = true
+        container.scrollerStyle = .overlay
+        container.autohidesScrollers = true
+        container.documentView = editor
+        let options = existing?.options ?? preferredOptions(for: .text)
+        textSession = TextSession(editor: editor, container: container, index: index, anchor: anchor, options: options)
+        addSubview(container, positioned: .below, relativeTo: toolbar)
+        layoutTextEditor(refreshStyle: true)
+        window?.makeKey()
+        window?.makeFirstResponder(editor)
+        editor.setSelectedRange(NSRange(location: (editor.string as NSString).length, length: 0))
+        watchForOutsideTextClicks()
+        updateToolbar()
+        updateToolbarVisibility()
+        needsDisplay = true
+    }
+
+    private func layoutTextEditor(refreshStyle: Bool = false) {
+        guard let session = textSession else { return }
+        let target = imageRect
+        guard !target.isEmpty else { return }
+        if refreshStyle { session.editor.apply(options: session.options, imageRect: target) }
+        let anchor = PinnedAnnotation.viewPoint(session.anchor, in: target)
+        let width = max(1, target.maxX - anchor.x), height = max(1, anchor.y - target.minY)
+        let measured = session.editor.desiredSize(maxWidth: width, maxHeight: .greatestFiniteMagnitude)
+        let visibleHeight = min(height, measured.height)
+        session.container.frame = CGRect(x: anchor.x, y: anchor.y - visibleHeight,
+                                         width: measured.width, height: visibleHeight)
+        session.editor.setFrameSize(measured)
+    }
+
+    private func watchForOutsideTextClicks() {
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        // Property controls live in this window. Leaving the key window alone is not a submit.
+        textClickMonitor = NSEvent.addLocalMonitorForEvents(matching: clicks) { [weak self] event in
+            if let self, let window = event.window, window !== self.window { self.finishText(commit: true) }
+            return event
+        }
+        externalTextClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] _ in
+            self?.finishText(commit: true)
+        }
+    }
+
+    private func stopWatchingTextClicks() {
+        if let textClickMonitor { NSEvent.removeMonitor(textClickMonitor) }
+        if let externalTextClickMonitor { NSEvent.removeMonitor(externalTextClickMonitor) }
+        textClickMonitor = nil
+        externalTextClickMonitor = nil
+    }
+
+    fileprivate func discardTextEdit() {
+        finishText(commit: false)
+    }
+
+    private func finishText(commit: Bool) {
+        guard let session = textSession else { return }
+        if commit, session.editor.hasMarkedText() { session.editor.unmarkText() }
+        let text = session.editor.string
+        textSession = nil
+        stopWatchingTextClicks()
+        session.container.removeFromSuperview()
+        if window?.isKeyWindow == true { window?.makeFirstResponder(self) }
+        if commit, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let annotation = PinnedAnnotation(tool: .text, options: session.options, points: [session.anchor], text: text)
+            if let index = session.index {
+                let before = annotations[index]
+                if before.text != text || before.options != session.options {
+                    remember(.replace(index, undoValue(of: before)))
+                    annotations[index] = annotation
+                }
+                setSelection(index)
+            } else {
+                addAnnotation(annotation)
+                setSelection(annotations.count - 1)
+            }
+        }
+        updateToolbar()
+        updateToolbarVisibility()
+        needsDisplay = true
     }
 
     // MARK: 复制、存储、识字和右键菜单
@@ -325,6 +677,7 @@ final class PinnedImageView: NSView {
     }
 
     @objc func copy(_ sender: Any?) {
+        finishText(commit: true)
         if let composite = compositedImage {
             ScreenCapture.copyToPasteboard(NSImage(cgImage: composite, size: image.size))
         } else if original == nil {
@@ -337,6 +690,7 @@ final class PinnedImageView: NSView {
     }
 
     @objc private func saveAction() {
+        finishText(commit: true)
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "截图 \(Int(Date().timeIntervalSince1970)).png"
         panel.allowedContentTypes = [.png]
@@ -371,6 +725,7 @@ final class PinnedImageView: NSView {
 
     @objc fileprivate func insertInNote() {
         guard !isWorking else { return }
+        finishText(commit: true)
         guard let composite = compositedImage else {
             CaptureToast.shared.show("无法合成图片", accent: .systemRed)
             return
@@ -400,12 +755,11 @@ final class PinnedImageView: NSView {
         for tool in PinnedAnnotation.Tool.allCases {
             let item = NSMenuItem(title: tool.title, action: #selector(chooseToolFromMenu(_:)), keyEquivalent: "")
             item.tag = tool.rawValue
-            item.state = selectedTool == tool ? .on : .off
+            item.state = activeTool == tool ? .on : .off
             item.target = self
             menu.addItem(item)
         }
-        add("切换颜色 · \(ink.title)", action: #selector(cycleInk))
-        add("撤销标注  ⌘Z", action: #selector(undoAnnotation), enabled: !annotations.isEmpty)
+        add("撤销标注  ⌘Z", action: #selector(undoAnnotation), enabled: !history.isEmpty)
         menu.addItem(.separator())
         add("识别文字并复制  ⌘T", action: #selector(recognizeAndCopy), enabled: !isWorking)
         add("识别文字并存入笔记", action: #selector(recognizeAndAppend), enabled: !isWorking)
@@ -424,152 +778,6 @@ final class PinnedImageView: NSView {
 
     @objc private func closeAction() { onClose?() }
     @objc private func closeAllAction() { onCloseAll?() }
-}
-
-private final class PinnedImageButton: NSButton {
-    override var mouseDownCanMoveWindow: Bool { false }
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-}
-
-private final class PinnedImageToolbar: NSVisualEffectView {
-    private weak var owner: PinnedImageView?
-    private var toolButtons: [NSButton] = []
-    private var inkButton: NSButton!
-    private var undoButton: NSButton!
-    private var ocrButton: NSButton!
-    private var insertButton: NSButton!
-    private var copyButton: NSButton!
-    private var overflowButton: NSButton!
-    private let divider = NSBox()
-
-    init(target: PinnedImageView) {
-        super.init(frame: .zero)
-        owner = target
-        material = .popover
-        blendingMode = .withinWindow
-        state = .active
-        wantsLayer = true
-        layer?.cornerRadius = 12
-        layer?.masksToBounds = true
-        layer?.borderWidth = 0.5
-
-        for tool in PinnedAnnotation.Tool.allCases {
-            let button = addButton(tool.symbol, tool.title, #selector(PinnedImageView.chooseTool(_:)))
-            button.tag = tool.rawValue
-            button.setButtonType(.toggle)
-            toolButtons.append(button)
-        }
-        inkButton = addButton("circle.fill", "切换标注颜色", #selector(PinnedImageView.cycleInk))
-        undoButton = addButton("arrow.uturn.backward", "撤销标注（⌘Z）", #selector(PinnedImageView.undoAnnotation))
-        ocrButton = addButton("text.viewfinder", "OCR 识字（⌘T）", #selector(PinnedImageView.recognizeAndCopy))
-        insertButton = addButton("plus.rectangle.on.rectangle", "存进笔记", #selector(PinnedImageView.insertInNote))
-        copyButton = addButton("doc.on.doc", "复制图片（⌘C）", #selector(PinnedImageView.copy(_:)))
-        overflowButton = addButton("ellipsis", "钉图工具", #selector(PinnedImageView.showActions(_:)))
-        divider.boxType = .custom
-        divider.fillColor = .separatorColor
-        divider.borderWidth = 0
-        addSubview(divider)
-        updateBorder()
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-    override var mouseDownCanMoveWindow: Bool { false }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        updateBorder()
-    }
-
-    private func updateBorder() {
-        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        layer?.borderColor = (dark ? NSColor.white.withAlphaComponent(0.19)
-                                   : NSColor.black.withAlphaComponent(0.15)).cgColor
-    }
-
-    private func addButton(_ symbol: String, _ label: String, _ action: Selector) -> NSButton {
-        let button = PinnedImageButton(frame: .zero)
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
-        button.imagePosition = .imageOnly
-        button.imageScaling = .scaleNone
-        button.font = .systemFont(ofSize: 11, weight: .medium)
-        button.title = ""
-        button.isBordered = false
-        button.wantsLayer = true
-        button.layer?.cornerRadius = 5
-        button.target = owner
-        button.action = action
-        button.toolTip = label
-        button.setAccessibilityLabel(label)
-        addSubview(button)
-        return button
-    }
-
-    func update(tool: PinnedAnnotation.Tool?, ink: PinnedAnnotation.Ink, canUndo: Bool, isWorking: Bool) {
-        for (kind, button) in zip(PinnedAnnotation.Tool.allCases, toolButtons) {
-            let active = kind == tool
-            button.state = active ? .on : .off
-            button.contentTintColor = active ? .systemBlue : .labelColor
-            button.layer?.backgroundColor = active ? NSColor.systemBlue.withAlphaComponent(0.18).cgColor
-                                                  : NSColor.clear.cgColor
-        }
-        inkButton.contentTintColor = ink.color
-        let colorLabel = "切换标注颜色 · \(ink.title)"
-        inkButton.toolTip = colorLabel
-        inkButton.setAccessibilityLabel(colorLabel)
-        undoButton.isEnabled = canUndo
-        ocrButton.isEnabled = !isWorking
-        insertButton.isEnabled = !isWorking
-    }
-
-    func layout(in bounds: CGRect) {
-        let leading = toolButtons + [inkButton!, undoButton!]
-        let trailing = [ocrButton!, insertButton!, copyButton!]
-        let available = bounds.width - 12
-        let expanded = available >= 353
-        let singleRow = available >= 239
-        let overflow = !singleRow && (available < 158 || bounds.height < 85)
-
-        for button in leading + trailing { button.isHidden = overflow }
-        overflowButton.isHidden = !overflow
-        divider.isHidden = !singleRow || overflow
-        if overflow {
-            place(width: 38, height: 33, in: bounds)
-            overflowButton.frame = CGRect(x: 6, y: 4, width: 26, height: 25)
-            return
-        }
-
-        configure(ocrButton, label: expanded ? "OCR 识字" : "OCR")
-        configure(insertButton, label: expanded || !singleRow ? "存进笔记" : "")
-        configure(copyButton, label: expanded || !singleRow ? "复制" : "")
-        let iconWidth: CGFloat = 23
-        let leadingWidth = CGFloat(leading.count) * iconWidth
-        let trailingWidths: [CGFloat] = expanded ? [82, 70, 51]
-            : (singleRow ? [43, 23, 23] : [43, 66, 38])
-        let trailingWidth = trailingWidths.reduce(0, +)
-        let width = singleRow ? leadingWidth + trailingWidth + 12 : max(leadingWidth, trailingWidth) + 12
-        place(width: width, height: singleRow ? 33 : 58, in: bounds)
-        let firstX: CGFloat = singleRow ? 4 : (width - leadingWidth) / 2
-        let firstY: CGFloat = singleRow ? 4 : 29
-        for (index, button) in leading.enumerated() {
-            button.frame = CGRect(x: firstX + CGFloat(index) * iconWidth, y: firstY, width: iconWidth, height: 25)
-        }
-        divider.frame = CGRect(x: firstX + leadingWidth + 1, y: 8, width: 1, height: 17)
-        var nextX = singleRow ? firstX + leadingWidth + 4 : (width - trailingWidth) / 2
-        for (button, buttonWidth) in zip(trailing, trailingWidths) {
-            button.frame = CGRect(x: nextX, y: 4, width: buttonWidth, height: 25)
-            nextX += buttonWidth
-        }
-    }
-
-    private func configure(_ button: NSButton, label: String) {
-        button.title = label
-        button.imagePosition = label.isEmpty ? .imageOnly : .imageLeading
-    }
-
-    private func place(width: CGFloat, height: CGFloat, in bounds: CGRect) {
-        frame = CGRect(x: ((bounds.width - width) / 2).rounded(), y: 6, width: width, height: height)
-    }
 }
 
 // MARK: - 多重管理
