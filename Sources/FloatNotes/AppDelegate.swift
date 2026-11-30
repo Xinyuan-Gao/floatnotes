@@ -7,6 +7,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var ballView: FloatingBallView?
     private var hotKeys: [GlobalHotKey] = []
     private var watcher: NoteWatcher?
+    private weak var launcherMenu: NSMenu?
+    private var launcherCaptureSource: SelectionCapture.Source?
+    private var captureInProgress = false
+
+    private enum CaptureTrigger: String {
+        case hotKey = "快捷键"
+        case launcherMenu = "悬浮球菜单"
+        case statusMenu = "状态栏菜单"
+    }
+
+    private struct MenuCaptureContext {
+        let source: SelectionCapture.Source?
+        let trigger: CaptureTrigger
+    }
+
+    private var captureActionTitle: String {
+        Settings.shared.captureToDailyNote ? "划词存入今日笔记" : "划词新建笔记"
+    }
 
     private var isSelfTest = false
 
@@ -295,7 +313,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Self.log("""
         ─────────────────────────────────────────────
          悬浮笔记 M1
-         ⌥⌘N 新建  ⌥⌘E 划词新建  ⌥⌘K 搜索
+         ⌥⌘N 新建  ⌥⌘E \(captureActionTitle)  ⌥⌘K 搜索
          ⌥⌘H 显隐全部  ⌥⌘R 全部收起  ⌥⌘L 覆盖菜单栏
         ─────────────────────────────────────────────
         """)
@@ -514,6 +532,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         菜单栏多了一个图标，屏幕边缘多了一个悬浮球。
 
         · 点悬浮球 → 新建笔记；双击直接新建
+        · 在原文中选中文字，按 ⌥⌘E \(captureActionTitle)
         · 笔记窗口永远浮在最上层，切到全屏网页也盖不住它
         · 点笔记窗口打字不会打断你正在看的页面
 
@@ -582,10 +601,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         new.target = self
         menu.addItem(new)
 
-        let capture = NSMenuItem(title: "✂️  划词新建（抓取选中文字）",
-                                 action: #selector(captureSelection), keyEquivalent: "e")
+        let isLauncher = menu === launcherMenu
+        let capture = NSMenuItem(title: "✂️  \(captureActionTitle)",
+                                 action: #selector(captureSelectionFromMenu(_:)), keyEquivalent: "e")
         capture.keyEquivalentModifierMask = [.option, .command]
         capture.target = self
+        capture.representedObject = MenuCaptureContext(
+            source: isLauncher ? launcherCaptureSource : SelectionCapture.frontmostSource(),
+            trigger: isLauncher ? .launcherMenu : .statusMenu
+        )
         menu.addItem(capture)
 
         let search = NSMenuItem(title: "🔍  搜索笔记…", action: #selector(searchNotes), keyEquivalent: "k")
@@ -819,8 +843,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === statusItem?.menu,
+              let source = SelectionCapture.frontmostSource(),
+              let item = menu.items.first(where: { $0.action == #selector(captureSelectionFromMenu(_:)) })
+        else { return }
+        item.representedObject = MenuCaptureContext(source: source, trigger: .statusMenu)
+    }
+
     private func showLauncherMenu(anchor: NSView) {
         let menu = NSMenu()
+        launcherMenu = menu
+        launcherCaptureSource = SelectionCapture.frontmostSource()
+        defer {
+            launcherMenu = nil
+            launcherCaptureSource = nil
+        }
         menu.delegate = self
         menu.popUp(positioning: nil,
                    at: NSPoint(x: 0, y: anchor.bounds.minY - 4),
@@ -931,25 +969,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Self.log("[sync] 已监听 \(NoteStore.shared.root.path)")
     }
 
-    /// ⌥⌘E：抓取当前选中文字 + 来源，直接开一篇新笔记
-    @objc private func captureSelection() {
-        guard SelectionCapture.isTrusted else {
+    /// ⌥⌘E：抓取当前原文选区，按设置存入今日笔记或新建摘录笔记。
+    private func captureSelection() {
+        startSelectionCapture(from: SelectionCapture.frontmostSource(), trigger: .hotKey)
+    }
+
+    @objc private func captureSelectionFromMenu(_ sender: NSMenuItem) {
+        let context = sender.representedObject as? MenuCaptureContext
+        startSelectionCapture(from: context?.source, trigger: context?.trigger ?? .statusMenu)
+    }
+
+    private func startSelectionCapture(from source: SelectionCapture.Source?, trigger: CaptureTrigger) {
+        guard !captureInProgress else { return }
+        captureInProgress = true
+        Self.log("[capture] 触发=\(trigger.rawValue) 来源快照=\(source?.appName ?? "无")")
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.captureInProgress = false }
+            if trigger != .hotKey {
+                // 菜单动作可能在 AppKit 结束跟踪前执行。给原应用一个短暂的恢复机会。
+                try? await Task.sleep(nanoseconds: 80_000_000)
+            }
+            switch await SelectionCapture.capture(from: source) {
+            case .success(let selection):
+                self.saveCapturedSelection(selection, from: source)
+            case .failure(let reason):
+                self.showSelectionCaptureFailure(reason, trigger: trigger)
+            }
+        }
+    }
+
+    private func showSelectionCaptureFailure(_ reason: SelectionCapture.Failure, trigger: CaptureTrigger) {
+        let message: String
+        switch reason {
+        case .permissionDenied:
+            Self.log("[capture] 缺少辅助功能权限")
             promptAccessibility()
             return
+        case .sourceUnavailable:
+            message = trigger == .hotKey
+                ? "请在其他应用选中文字后按 ⌥⌘E"
+                : "未能读取原应用选区，请回到原文选中后按 ⌥⌘E"
+        case .noSelectedText:
+            message = "未检测到选中文字，请先选中后按 ⌥⌘E"
         }
+        Self.log("[capture] 触发=\(trigger.rawValue) 失败=\(message)")
+        CaptureToast.shared.show(message, accent: .systemOrange)
+    }
 
-        guard let sel = SelectionCapture.capture() else {
-            Self.log("[capture] 没有抓到选中内容，改为新建空笔记")
-            NoteWindowManager.shared.newNote()
-            return
-        }
-
+    private func saveCapturedSelection(_ sel: CapturedSelection, from source: SelectionCapture.Source?) {
         Self.log("[capture] 方式=\(sel.method) 字数=\(sel.text.count) "
                + "来源=\(sel.sourceApp ?? "?") 标题=\(sel.sourceTitle ?? "无") "
                + "URL=\(sel.sourceURL ?? "无")")
 
         if Settings.shared.captureToDailyNote {
-            captureToDailyNote(sel)
+            captureToDailyNote(sel, from: source)
         } else {
             let markdown = SelectionNote.markdown(for: sel)
             let id = NoteStore.shared.uniqueNoteID(base: SelectionNote.noteTitle(for: sel))
@@ -959,7 +1033,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// 静默路线：追加到今日笔记，只弹一个不抢焦点的提示
-    private func captureToDailyNote(_ sel: CapturedSelection) {
+    private func captureToDailyNote(_ sel: CapturedSelection, from source: SelectionCapture.Source?) {
         DailyNote.append(entry: DailyNote.entry(for: sel)) { [weak self] id in
             guard let self else { return }
             guard !id.isEmpty else {
@@ -972,7 +1046,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             CaptureToast.shared.show("已存入今日笔记 · 第 \(count) 条") { [weak self] in
                 self?.openTodayNote()
             }
-            Self.log("[capture] 已静默存入 \(id)，当前 \(count) 条")
+            Self.log("[capture] 已静默存入 \(id)，当前 \(count) 条，来源仍在前台=\(source?.isFrontmost == true ? "是" : "否")")
         }
     }
 
@@ -2462,10 +2536,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         default: policyName = "其他"
         }
         Self.log("[selftest] 激活策略 = \(policyName)；S3 焦点检查是在此策略下做的")
-        let captured = SelectionCapture.capture()
-        Self.log("[selftest] 当前选区捕获 = \(captured == nil ? "无选区（正常）" : "抓到 \(captured!.text.count) 字")")
-
-        stage11()
+        Task { @MainActor in
+            switch await SelectionCapture.capture(allowClipboardFallback: false) {
+            case .success(let selection):
+                Self.log("[selftest] 当前选区捕获 = 抓到 \(selection.text.count) 字")
+            case .failure(let reason):
+                Self.log("[selftest] 当前选区捕获 = \(reason)")
+            }
+            self.stage11()
+        }
     }
 
     /// 外部改动同步：直接写文件模拟 Obsidian 修改，验证打开的窗口会刷新

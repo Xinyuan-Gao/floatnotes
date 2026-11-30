@@ -152,8 +152,8 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.radioGroup)
                 Text(model.captureMode == "daily"
-                     ? "选中文字按 ⌥⌘E，直接追加到当天那一篇，只弹一个小提示，不打断你读文章。读完用 ⌥⌘T 打开今日笔记统一整理。"
-                     : "每摘录一条就开一个新窗口。适合边读边展开写的情况。")
+                     ? "在原文选中文字后按 ⌥⌘E，摘录会存入今日笔记并显示提示。按 ⌥⌘T 查看，按 ⌥⌘G 整理归档。"
+                     : "在原文选中文字后按 ⌥⌘E，每条摘录会新建一篇笔记并打开独立窗口。")
                     .font(.caption).foregroundStyle(.secondary)
             } header: {
                 Label("划词捕获", systemImage: "scissors")

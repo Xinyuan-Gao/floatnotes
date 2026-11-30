@@ -18,14 +18,35 @@ struct CapturedSelection {
 /// 拿不到文字时退回「模拟 ⌘C + 读剪贴板」，并会还原用户原来的剪贴板内容。
 enum SelectionCapture {
 
-    // AX 属性名直接用字符串常量，绕开 CFString/String 的类型差异
+    struct Source {
+        fileprivate let application: NSRunningApplication
+        fileprivate let element: AXUIElement
+        fileprivate let focusedElement: AXUIElement?
+        fileprivate let focusedWindow: AXUIElement?
+
+        var appName: String? { application.localizedName }
+        var isFrontmost: Bool {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == application.processIdentifier
+        }
+    }
+
+    enum Failure: Error {
+        case permissionDenied
+        case sourceUnavailable
+        case noSelectedText
+    }
+
     private static let attrFocusedElement = "AXFocusedUIElement" as CFString
-    private static let attrFocusedWindow  = "AXFocusedWindow" as CFString
-    private static let attrSelectedText   = "AXSelectedText" as CFString
-    private static let attrDocument       = "AXDocument" as CFString
-    private static let attrURL            = "AXURL" as CFString
-    private static let attrTitle          = "AXTitle" as CFString
-    private static let attrParent         = "AXParent" as CFString
+    private static let attrFocusedWindow = "AXFocusedWindow" as CFString
+    private static let attrSelectedText = "AXSelectedText" as CFString
+    private static let attrDocument = "AXDocument" as CFString
+    private static let attrURL = "AXURL" as CFString
+    private static let attrTitle = "AXTitle" as CFString
+    private static let attrParent = "AXParent" as CFString
+    private static let attrRole = "AXRole" as CFString
+    private static let attrChildren = "AXChildren" as CFString
+
+    @MainActor private static var clipboardCaptureInProgress = false
 
     // MARK: - 权限
 
@@ -41,77 +62,102 @@ enum SelectionCapture {
 
     // MARK: - 捕获
 
-    static func capture(allowClipboardFallback: Bool = true) -> CapturedSelection? {
-        let front = NSWorkspace.shared.frontmostApplication
-        let appName = front?.localizedName
+    /// 菜单展开前保留原 App 的焦点引用。用户触发捕获后再读选区。
+    static func frontmostSource() -> Source? {
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
+        let element = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(element, 0.25)
+        let trusted = isTrusted
+        return Source(application: app, element: element,
+                      focusedElement: trusted ? elementAttr(element, attrFocusedElement) : nil,
+                      focusedWindow: trusted ? elementAttr(element, attrFocusedWindow) : nil)
+    }
 
-        // 如果前台就是我们自己，模拟 ⌘C 只会去复制我们自己的内容
-        // （WKWebView 甚至会把整页复制成 web archive），
-        // 既没有意义，还会把用户的剪贴板冲掉。直接不兜底。
-        let isSelf = front?.bundleIdentifier == Bundle.main.bundleIdentifier
-        let mayUseClipboard = allowClipboardFallback && !isSelf
+    @MainActor
+    static func capture(from source: Source? = SelectionCapture.frontmostSource(),
+                        allowClipboardFallback: Bool = true) async -> Result<CapturedSelection, Failure> {
+        guard isTrusted else { return .failure(.permissionDenied) }
+        guard let source, !source.application.isTerminated else { return .failure(.sourceUnavailable) }
 
-        if let (text, element) = axSelectedText(), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let title = element.flatMap { windowTitle(from: $0) }
-            let url = element.flatMap { documentURL(from: $0) }
-            return CapturedSelection(text: text, sourceApp: appName,
-                                     sourceTitle: title, sourceURL: url, method: "AX")
+        let focus = source.focusedElement ?? elementAttr(source.element, attrFocusedElement)
+        let window = source.focusedWindow ?? elementAttr(source.element, attrFocusedWindow)
+        let parents = focus.map(ancestors) ?? []
+        let webArea = parents.first(where: isWebArea)
+        if let text = [focus, webArea].compactMap({ $0 })
+            .lazy.compactMap({ nonBlank(copyAttr($0, attrSelectedText) as? String) }).first {
+            return .success(selection(text, in: source, window: window, webArea: webArea,
+                                      ancestors: parents, method: "AX"))
         }
 
-        if mayUseClipboard, let text = clipboardSelection(),
-           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let window = axFocusedWindow()
-            let title = window.flatMap { copyAttr($0, attrTitle) as? String }
-            let url = window.flatMap { documentURL(from: $0) }
-            return CapturedSelection(text: text, sourceApp: appName,
-                                     sourceTitle: title, sourceURL: url, method: "剪贴板")
+        // 只向仍在前台的原 App 发送 ⌘C，避免菜单把复制送错窗口。
+        guard source.isFrontmost else { return .failure(.sourceUnavailable) }
+        if allowClipboardFallback, let text = await clipboardSelection(from: source) {
+            return .success(selection(text, in: source, window: window, webArea: webArea,
+                                      ancestors: parents, method: "剪贴板"))
         }
+        return .failure(source.isFrontmost ? .noSelectedText : .sourceUnavailable)
+    }
 
+    // MARK: - AX 来源
+
+    private static func selection(_ text: String, in source: Source, window: AXUIElement?,
+                                  webArea: AXUIElement?, ancestors: [AXUIElement],
+                                  method: String) -> CapturedSelection {
+        let area = webArea ?? window.flatMap(findWebArea)
+        // 选区自身的 AXURL 可能只是文字所指向的超链接。页面来源应读原窗口或网页区域。
+        let url = area.flatMap(documentURL) ?? window.flatMap(documentURL)
+        let title = area.flatMap { nonBlank(copyAttr($0, attrTitle) as? String) }
+            ?? window.flatMap { nonBlank(copyAttr($0, attrTitle) as? String) }
+            ?? ancestors.lazy.compactMap { nonBlank(copyAttr($0, attrTitle) as? String) }.first
+        return CapturedSelection(text: text, sourceApp: source.appName,
+                                 sourceTitle: title, sourceURL: url, method: method)
+    }
+
+    private static func ancestors(of element: AXUIElement) -> [AXUIElement] {
+        var elements = [element]
+        while elements.count < 12, let last = elements.last,
+              let parent = elementAttr(last, attrParent) {
+            elements.append(parent)
+        }
+        return elements
+    }
+
+    private static func isWebArea(_ element: AXUIElement) -> Bool {
+        copyAttr(element, attrRole) as? String == "AXWebArea"
+    }
+
+    /// 浏览器焦点可能落在工具栏。只在原窗口内寻找页面，并限制遍历范围。
+    private static func findWebArea(_ window: AXUIElement) -> AXUIElement? {
+        var elements = [window]
+        let limit = 96
+        var index = 0
+        while index < elements.count {
+            let element = elements[index]
+            if isWebArea(element), documentURL(from: element) != nil { return element }
+            index += 1
+            guard elements.count < limit,
+                  let children = copyAttr(element, attrChildren) as? [AXUIElement] else { continue }
+            elements.append(contentsOf: children.prefix(limit - elements.count))
+        }
         return nil
     }
 
-    // MARK: - AX 主路径
-
-    private static func axSelectedText() -> (String, AXUIElement?)? {
-        let system = AXUIElementCreateSystemWide()
-        guard let focused = copyAttr(system, attrFocusedElement) else { return nil }
-        let element = unsafeBitCast(focused, to: AXUIElement.self)
-        guard let text = copyAttr(element, attrSelectedText) as? String else { return nil }
-        return (text, element)
-    }
-
-    private static func axFocusedWindow() -> AXUIElement? {
-        let system = AXUIElementCreateSystemWide()
-        guard let w = copyAttr(system, attrFocusedWindow) else { return nil }
-        return unsafeBitCast(w, to: AXUIElement.self)
-    }
-
-    /// 从元素往上找，直到找到暴露文档 URL 的祖先（浏览器一般挂在 web area / window 上）
-    private static func documentURL(from element: AXUIElement, depth: Int = 0) -> String? {
-        guard depth < 10 else { return nil }
-
+    private static func documentURL(from element: AXUIElement) -> String? {
         for attr in [attrDocument, attrURL] {
-            if let v = copyAttr(element, attr) {
-                if let s = v as? String, !s.isEmpty, s.hasPrefix("http") { return s }
-                if let u = v as? URL, !u.absoluteString.isEmpty { return u.absoluteString }
-            }
-        }
-
-        guard let parent = copyAttr(element, attrParent) else { return nil }
-        return documentURL(from: unsafeBitCast(parent, to: AXUIElement.self), depth: depth + 1)
-    }
-
-    /// 往上找窗口标题
-    private static func windowTitle(from element: AXUIElement) -> String? {
-        if let t = copyAttr(element, attrTitle) as? String, !t.isEmpty { return t }
-        var current: AXUIElement? = element
-        for _ in 0..<10 {
-            guard let el = current, let parent = copyAttr(el, attrParent) else { break }
-            let p = unsafeBitCast(parent, to: AXUIElement.self)
-            if let t = copyAttr(p, attrTitle) as? String, !t.isEmpty { return t }
-            current = p
+            let value = copyAttr(element, attr)
+            let raw = (value as? URL)?.absoluteString ?? (value as? String)
+            guard let raw, let url = URL(string: raw),
+                  let scheme = url.scheme?.lowercased(),
+                  ["https", "http", "file"].contains(scheme) else { continue }
+            return url.absoluteString
         }
         return nil
+    }
+
+    private static func elementAttr(_ element: AXUIElement, _ attr: CFString) -> AXUIElement? {
+        guard let value = copyAttr(element, attr), CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return unsafeBitCast(value, to: AXUIElement.self)
     }
 
     private static func copyAttr(_ element: AXUIElement, _ attr: CFString) -> CFTypeRef? {
@@ -120,67 +166,66 @@ enum SelectionCapture {
         return err == .success ? value : nil
     }
 
+    private static func nonBlank(_ text: String?) -> String? {
+        guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return text
+    }
+
     // MARK: - 剪贴板兜底
 
-    /// 模拟 ⌘C 取选中内容，并把用户原本的剪贴板还原回去。
-    private static func clipboardSelection() -> String? {
+    @MainActor
+    private static func clipboardSelection(from source: Source) async -> String? {
+        guard !clipboardCaptureInProgress else { return nil }
+        clipboardCaptureInProgress = true
+        defer { clipboardCaptureInProgress = false }
+
         let pb = NSPasteboard.general
         let savedCount = pb.changeCount
+        let savedTypes = (pb.pasteboardItems ?? []).map { Set($0.types) }
         let savedItems = PasteboardSnapshot.capture()
+        // 跳过不能完整备份的内容，例如尚未提供数据的文件承诺。
+        guard savedTypes == savedItems.map({ Set($0.keys) }),
+              pb.changeCount == savedCount, source.isFrontmost,
+              postCommandC(to: source.application.processIdentifier) else { return nil }
 
-        postCommandC()
-
-        // 等剪贴板真的变掉（最多 0.4 秒）
-        var waited = 0.0
-        while pb.changeCount == savedCount && waited < 0.4 {
-            usleep(20_000)
-            waited += 0.02
-        }
-
-        guard pb.changeCount != savedCount else {
-            PasteboardSnapshot.restore(savedItems)
-            return nil
-        }
-
-        // ★ 再等一小会儿再读、再还原。
-        //   ⌘C 的剪贴板写入是「异步」的（WKWebView 要经 web 进程转发），
-        //   changeCount 变了只说明有人开始写，不代表数据已经落定。
-        //   立刻还原的话，会被那个迟到的写入覆盖掉 —— 表现就是剪贴板被清空。
-        usleep(200_000)
-
-        let text = pb.string(forType: .string)
-        PasteboardSnapshot.restore(savedItems)
-
-        // ⌘C 的落地时间可能比想象中晚得多（WKWebView 要经 web 进程，
-        // 实测能拖到一秒以上）。这里隔一段时间再确认一次，
-        // 被覆盖就再还一次 —— 用户原来的剪贴板不能被我们弄丢。
-        scheduleRestoreCheck(savedItems)
-        return text
-
-    }
-
-    /// 延迟复查：迟到的写入盖掉了就再还原一次
-    private static func scheduleRestoreCheck(_ savedItems: PasteboardSnapshot.Items) {
-        guard let want = savedItems.first?[.string].flatMap({ String(data: $0, encoding: .utf8) })
-        else { return }
-        for delay in [0.6, 1.5, 3.0] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                if NSPasteboard.general.string(forType: .string) != want {
-                    PasteboardSnapshot.restore(savedItems)
-                }
+        let clock = ContinuousClock()
+        let deadline = clock.now + .milliseconds(1500)
+        var emptyGeneration: Int?
+        while clock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(20))
+            let count = pb.changeCount
+            guard count != savedCount else { continue }
+            guard source.isFrontmost else { return nil }
+            // 浏览器可以先清空再异步写入。等到有实际项目才接受该次写入。
+            if pb.pasteboardItems?.isEmpty != false {
+                if emptyGeneration == nil { emptyGeneration = count }
+                continue
             }
+            let text = nonBlank(pb.string(forType: .string))
+            try? await Task.sleep(for: .milliseconds(60))
+            // 有更新的写入时放弃还原，避免覆盖用户刚复制的内容。
+            guard pb.changeCount == count else { return nil }
+            PasteboardSnapshot.restore(savedItems)
+            return text
         }
+        // 原 App 只清空但没写入时，恢复仍由这次复制占用的空版本。
+        if let emptyGeneration, pb.changeCount == emptyGeneration,
+           pb.pasteboardItems?.isEmpty != false, source.isFrontmost {
+            PasteboardSnapshot.restore(savedItems)
+        }
+        return nil
     }
 
-    private static func postCommandC() {
+    private static func postCommandC(to pid: pid_t) -> Bool {
         let source = CGEventSource(stateID: .combinedSessionState)
         let keyC: CGKeyCode = 0x08   // 'c'
         guard let down = CGEvent(keyboardEventSource: source, virtualKey: keyC, keyDown: true),
-              let up = CGEvent(keyboardEventSource: source, virtualKey: keyC, keyDown: false) else { return }
+              let up = CGEvent(keyboardEventSource: source, virtualKey: keyC, keyDown: false) else { return false }
         down.flags = .maskCommand
         up.flags = .maskCommand
-        down.post(tap: .cgAnnotatedSessionEventTap)
-        up.post(tap: .cgAnnotatedSessionEventTap)
+        down.postToPid(pid)
+        up.postToPid(pid)
+        return true
     }
 }
 
