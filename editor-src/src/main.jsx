@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
-import { blockToNode, inlineContentToNodes } from "@blocknote/core";
+import { BlockNoteSchema, blockToNode, createBlockSpec, inlineContentToNodes } from "@blocknote/core";
 import { useCreateBlockNote } from "@blocknote/react";
 import { BlockNoteView } from "@blocknote/mantine";
 import { zh } from "@blocknote/core/locales";
@@ -89,6 +89,21 @@ function requestUpload(file) {
 }
 
 // ── 编辑器 ─────────────────────────────────────────────────
+// BlockNote 的 Markdown 转换器支持 <hr>，默认块集合会将其丢弃。
+const renderHorizontalRule = () => ({ dom: document.createElement("hr") });
+const editorSchema = BlockNoteSchema.create().extend({
+  blockSpecs: {
+    horizontalRule: createBlockSpec(
+      { type: "horizontalRule", propSchema: {}, content: "none" },
+      {
+        parse: (element) => element.tagName === "HR" ? {} : undefined,
+        render: renderHorizontalRule,
+        toExternalHTML: renderHorizontalRule,
+      },
+    )(),
+  },
+});
+
 // ── Markdown 的行内颜色、高亮与下划线 ───────────────────────
 //
 // Markdown 本身表达不了颜色，BlockNote 的 markdown 导出也会把颜色丢掉
@@ -895,6 +910,7 @@ function App() {
 
   const editor = useCreateBlockNote({
     dictionary: zh,
+    schema: editorSchema,
     uploadFile: async (file) => {
       const name = await requestUpload(file);
       if (!name) throw new Error("图片保存失败");

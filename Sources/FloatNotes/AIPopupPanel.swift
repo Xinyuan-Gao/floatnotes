@@ -250,7 +250,7 @@ private struct AICard: View {
                             Text(session.lastQuestion).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
                         if !session.answer.isEmpty {
-                            Text(session.answer).font(.system(size: 13)).textSelection(.enabled)
+                            AIMarkdownView(markdown: session.answer, isStreaming: session.running)
                                 .accessibilityIdentifier("AIAnswer")
                         } else if session.running {
                             Label("正在生成…", systemImage: "ellipsis").foregroundStyle(.secondary)

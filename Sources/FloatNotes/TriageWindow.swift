@@ -519,9 +519,7 @@ struct TriageView: View {
                 DisclosureGroup(isExpanded: $summaryExpanded) {
                     if !model.aiSummary.isEmpty {
                         ScrollView {
-                            Text(model.aiSummary)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            AIMarkdownView(markdown: model.aiSummary, isStreaming: model.isGenerating, fontSize: 12)
                                 .padding(.top, 4)
                         }
                         .frame(maxHeight: 124)
@@ -675,7 +673,7 @@ struct TriageView: View {
                 }
             }
             if !advice.reason.isEmpty {
-                Text(advice.reason)
+                Text(AIMarkdownDocument.inline(advice.reason))
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
             }
