@@ -13,6 +13,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     private let noteOperations = DispatchGroup()
     private var savingBeforeQuit = false
     private(set) var isChangingNotesDirectory = false
+    private var editorAIRequest = UUID()
 
     var onLog: ((String) -> Void)?
 
@@ -102,6 +103,13 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         editor.onFormatBarRequest = { [weak panel] open in
             panel?.setFormatBarOpen(open)
         }
+        editor.onAISelectionRequest = { [weak self, weak panel] request in
+            if let panel { self?.askAIAboutSelection(request, in: panel) }
+        }
+        panel.onAIRequest = { [weak self, weak panel] command, anchor in
+            if let panel { self?.askAIAboutNote(command, in: panel, anchor: anchor) }
+        }
+        editor.setAIEnabled(Settings.shared.aiEnabled)
         panel.attachEditor(editor)
         applyAppearance(to: panel, editor: nil)
 
@@ -388,6 +396,53 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         return true
     }
 
+    /// 归档前保存并锁定这批编辑器，避免旧的网页编辑器快照覆盖刚归档的内容。
+    func withSavedNotesForTriage<Value>(_ ids: Set<String>,
+                                       change: @escaping () -> (Value, Set<String>),
+                                       completion: @escaping (Result<Value, Error>) -> Void) {
+        var locked: [String] = []
+        for id in ids.sorted() {
+            guard beginNoteOperation(id) else {
+                for acquired in locked { finishNoteOperation(acquired) }
+                completion(.failure(NoteStore.FileChangeError.busy(id)))
+                return
+            }
+            locked.append(id)
+        }
+
+        let group = DispatchGroup()
+        var saved = true
+        for id in locked {
+            if let panel = panels[id] {
+                group.enter()
+                saveBeforeClosing(panel, showError: false) { ready in
+                    saved = saved && ready
+                    group.leave()
+                }
+            } else {
+                let ready = NoteStore.shared.flushPendingWrite(for: id)
+                saved = saved && ready
+            }
+        }
+        group.notify(queue: .main) {
+            let result: Result<Value, Error>
+            if saved {
+                let (value, changed) = change()
+                for id in changed {
+                    self.panels[id]?.editorView?.load(markdown: NoteStore.toEditorForm(NoteStore.shared.load(id)))
+                }
+                result = .success(value)
+            } else {
+                result = .failure(NoteStore.DirectoryChangeError.unsaved)
+            }
+            for id in locked {
+                self.panels[id]?.editorView?.resumeEditing()
+                self.finishNoteOperation(id)
+            }
+            completion(result)
+        }
+    }
+
     private func finishNoteOperation(_ id: String) {
         notesInOperation.remove(id)
         noteOperations.leave()
@@ -404,6 +459,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         let id = panel.noteID
         NoteStore.shared.saveFrame(panel.frameForPersistence, for: id)
         panel.editorView?.detachFromNote()
+        panel.onAIRequest = nil
         recentNoteIDs.removeAll { $0 == id }
         panels.removeValue(forKey: id)
     }
@@ -438,6 +494,88 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
 
     // MARK: - 设置
 
+    private static let selectionAIPrompts: [(id: String, prompt: AIPopupPanel.Prompt)] = [
+        ("summarize", .init(title: "提炼要点", text: "提炼要点。仅概括选中文字的核心内容与结论。")),
+        ("rewrite", .init(title: "润色改写", text: "润色改写选中文字，保持原意与语种，仅输出改写后的内容。")),
+        ("translate", .init(title: "中英互译", text: "中英互译。中文译成英文，英文译成简体中文，只输出译文。")),
+        ("explain", .init(title: "解释概念", text: "解释选中文字中的概念。用通俗表达说明含义，可举简短例子。")),
+        ("checklist", .init(title: "转为待办清单", text: "转为待办清单，每项以标准 Markdown 的 - [ ] 开头。只输出清单，不加代码围栏，不编造任务。")),
+    ]
+
+    private func canUseEditorAI(_ panel: NotePanel?, noteID: String, directory: URL) -> Bool {
+        guard let panel else { return false }
+        return Settings.shared.aiEnabled && !isChangingNotesDirectory && !savingBeforeQuit
+            && !notesInOperation.contains(noteID) && panel.noteID == noteID
+            && panels[noteID] === panel && NoteStore.shared.root == directory
+    }
+
+    private func askAIAboutSelection(_ selection: WebEditorView.AISelection, in panel: NotePanel) {
+        let id = panel.noteID
+        let directory = NoteStore.shared.root
+        guard canUseEditorAI(panel, noteID: id, directory: directory) else { return }
+        let prompts = Self.selectionAIPrompts
+        let instruction = prompts.first { $0.id == selection.preset }?.prompt.text
+        guard instruction != nil || selection.preset == "custom" else { return }
+        editorAIRequest = UUID()
+        AIPopupPanel.show(title: "选字 AI", context: "笔记「\(id)」中的选中文字：\n\(selection.text)",
+                          preview: selection.text, anchor: selection.anchor ?? panel.frame,
+                          prompts: prompts.map(\.prompt),
+                          actions: [
+                            aiEditAction("替换选中", .replace, panel: panel, noteID: id,
+                                         directory: directory, selection: selection.token),
+                            aiEditAction("插到下方", .below, panel: panel, noteID: id,
+                                         directory: directory, selection: selection.token),
+                          ], initialPrompt: instruction)
+    }
+
+    private func askAIAboutNote(_ command: NotePanel.AICommand, in panel: NotePanel, anchor: NSRect) {
+        let id = panel.noteID
+        let directory = NoteStore.shared.root
+        guard canUseEditorAI(panel, noteID: id, directory: directory), let editor = panel.editorView else { return }
+        let request = UUID()
+        editorAIRequest = request
+        editor.readForAI { [weak self, weak panel] markdown in
+            guard let self, let panel, self.editorAIRequest == request,
+                  self.canUseEditorAI(panel, noteID: id, directory: directory) else { return }
+            guard let markdown, !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                CaptureToast.shared.show(markdown == nil ? "暂时无法读取笔记，请稍后重试" : "这篇笔记还没有正文",
+                                         accent: .systemOrange)
+                return
+            }
+            let prompts = NotePanel.AICommand.allCases.compactMap { choice in
+                choice.prompt.map { AIPopupPanel.Prompt(title: choice.title, text: $0) }
+            }
+            AIPopupPanel.show(title: "全文 AI 助手", context: "笔记「\(id)」当前全文：\n\(NoteStore.toDiskForm(markdown))",
+                              anchor: anchor, prompts: prompts, actions: [
+                                self.aiEditAction("插入文首", .start, panel: panel, noteID: id, directory: directory),
+                                self.aiEditAction("追加文末", .end, panel: panel, noteID: id, directory: directory),
+                              ], initialPrompt: command.prompt)
+        }
+    }
+
+    private func aiEditAction(_ title: String, _ placement: WebEditorView.AIPlacement, panel: NotePanel,
+                              noteID: String, directory: URL, selection: String? = nil) -> AIPopupPanel.Action {
+        AIPopupPanel.Action(title: title) { [weak self, weak panel] markdown in
+            guard let self, self.canUseEditorAI(panel, noteID: noteID, directory: directory),
+                  let editor = panel?.editorView else {
+                CaptureToast.shared.show("笔记窗口已变更或正在保存，请重试", accent: .systemOrange)
+                return
+            }
+            editor.applyAIResult(markdown, placement: placement, selection: selection) { result in
+                switch result {
+                case .ok:
+                    CaptureToast.shared.show("已应用到「\(noteID)」")
+                case .stale:
+                    CaptureToast.shared.show("原选区所在的笔记已修改，请重新选中文字", accent: .systemOrange)
+                case .empty:
+                    CaptureToast.shared.show("回答没有可插入的内容", accent: .systemOrange)
+                case .disabled, .error:
+                    CaptureToast.shared.show("暂时无法应用回答，请重试", accent: .systemOrange)
+                }
+            }
+        }
+    }
+
     /// 层级与字号（设置变化时调用）
     func applySettings() {
         let lvl = currentLevel
@@ -446,6 +584,8 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         let sharingType = Settings.shared.windowSharingType
         for panel in panels.values {
             panel.sharingType = sharingType
+            panel.updateAIControls()
+            panel.editorView?.setAIEnabled(Settings.shared.aiEnabled)
             if panel.isPinnedOnTop { panel.applyFloating(level: lvl) }
             panel.editorView?.setTextStyles(Settings.shared.textStyles(for: panel.noteID))
             applyAppearance(to: panel, editor: panel.editorView)

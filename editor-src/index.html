@@ -276,6 +276,7 @@
       .fn-format-mark[data-style="strike"] { text-decoration: line-through; }
       .fn-format-mark[data-style="code"] { font: 11px Menlo, monospace; }
       .fn-format-trigger { font-weight: 550; }
+      .fn-format-ai { color: var(--fn-format-active-text); }
       .fn-toolbar :is(.fn-format-block, .fn-format-language) {
         flex: 0 1 auto;
         max-width: 74px;
@@ -522,6 +523,28 @@
         .fn-dock [data-group="marks"] { grid-area: 2 / 1; }
         .fn-dock [data-after="marks"] { grid-area: 2 / 2; }
         .fn-dock [data-group="colors"] { grid-area: 2 / 3; }
+        .fn-dock.has-ai .fn-format-row {
+          grid-template-columns: max-content 1px minmax(0, max-content) 1px max-content;
+        }
+        .fn-dock.has-ai [data-group="typography"] { grid-column: 3 / -1; }
+        .fn-dock.has-ai [data-after="ai-entry"] { grid-area: 2 / 4; }
+        .fn-dock.has-ai [data-group="ai"] { grid-area: 2 / 5; }
+      }
+      @media (max-width: 380px) {
+        .fn-toolbar.has-ai {
+          --fn-format-mark-width: 22px;
+          --fn-format-gap: 2px;
+          --fn-format-trigger-padding: 3px;
+        }
+        .fn-toolbar.has-ai :is(.fn-format-block, .fn-format-language) { max-width: 49px; }
+      }
+      @media (max-width: 300px) {
+        .fn-toolbar.has-ai {
+          --fn-format-mark-width: 20px;
+          --fn-format-gap: 1px;
+          --fn-format-trigger-padding: 2px;
+        }
+        .fn-toolbar.has-ai .fn-format-ai .fn-format-chevron { display: none; }
       }
       @media (max-width: 340px) {
         .fn-toolbar {

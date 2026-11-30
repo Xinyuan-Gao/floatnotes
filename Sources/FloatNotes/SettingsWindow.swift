@@ -5,6 +5,36 @@ extension Notification.Name {
     static let floatNotesResetBall = Notification.Name("floatNotesResetBall")
 }
 
+enum AIProviderPreset: String, CaseIterable {
+    case custom, openAI, deepSeek, qwen, glm, kimi, openRouter, ollama
+
+    var label: String {
+        switch self {
+        case .custom: return "自定义"
+        case .openAI: return "OpenAI"
+        case .deepSeek: return "DeepSeek"
+        case .qwen: return "通义千问 (Qwen)"
+        case .glm: return "智谱 GLM"
+        case .kimi: return "Kimi (Moonshot)"
+        case .openRouter: return "OpenRouter"
+        case .ollama: return "本机 Ollama"
+        }
+    }
+
+    var defaults: (url: String, model: String)? {
+        switch self {
+        case .custom: return nil
+        case .openAI: return ("https://api.openai.com/v1", "gpt-4o-mini")
+        case .deepSeek: return ("https://api.deepseek.com", "deepseek-flash")
+        case .qwen: return ("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus")
+        case .glm: return ("https://open.bigmodel.cn/api/paas/v4", "glm-5.3-flash")
+        case .kimi: return ("https://api.moonshot.cn/v1", "kimi-k3.1-pro")
+        case .openRouter: return ("https://openrouter.ai/api/v1", "openai/gpt-4o-mini")
+        case .ollama: return ("http://localhost:11434/v1", "llama3.2")
+        }
+    }
+}
+
 /// 设置项的 SwiftUI 模型：读写都落到 Settings（UserDefaults）
 final class SettingsModel: ObservableObject {
     @Published var coverMenuBar: Bool        { didSet { Settings.shared.coverMenuBar = coverMenuBar } }
@@ -28,6 +58,53 @@ final class SettingsModel: ObservableObject {
     @Published var showInDock: Bool          { didSet { Settings.shared.showInDock = showInDock } }
     @Published var noteBackground: String    { didSet { Settings.shared.noteBackground = noteBackground } }
 
+    enum AITestState {
+        case idle, testing, success(Int), failure(String)
+    }
+
+    @Published var aiEnabled: Bool {
+        didSet {
+            Settings.shared.aiEnabled = aiEnabled
+            if aiEnabled { refreshAIKey() } else { resetAIConnectionTest() }
+        }
+    }
+    @Published private(set) var aiPreset: AIProviderPreset
+    @Published var aiBaseURL: String {
+        didSet {
+            Settings.shared.aiBaseURL = aiBaseURL
+            markCustomAIPreset()
+            refreshAIKey()
+            resetAIConnectionTest()
+        }
+    }
+    @Published var aiModelName: String {
+        didSet {
+            Settings.shared.aiModelName = aiModelName
+            markCustomAIPreset()
+            resetAIConnectionTest()
+        }
+    }
+    @Published var aiVisionModelName: String {
+        didSet { Settings.shared.aiVisionModelName = aiVisionModelName }
+    }
+    @Published var aiAPIKey = "" {
+        didSet {
+            guard !isLoadingAIKey, let aiKeyOrigin else { return }
+            do {
+                try AIKeychain.save(aiAPIKey, for: aiKeyOrigin)
+                aiKeyError = nil
+            } catch { aiKeyError = error.localizedDescription }
+            resetAIConnectionTest()
+        }
+    }
+    @Published private(set) var aiKeyOrigin: String?
+    @Published private(set) var aiKeyError: String?
+    @Published private(set) var aiTestState = AITestState.idle
+
+    private var isApplyingAIPreset = false
+    private var isLoadingAIKey = false
+    private var aiTest: Task<Void, Never>?
+
     @Published var launchAtLoginNote: String = LaunchAtLogin.statusDescription
     @Published private(set) var notesDirectory = NoteStore.shared.root
     @Published private(set) var isChangingNotesDirectory = false
@@ -46,6 +123,72 @@ final class SettingsModel: ObservableObject {
         captureMode = s.captureMode
         showInDock = s.showInDock
         noteBackground = s.noteBackground
+        aiEnabled = s.aiEnabled
+        aiPreset = AIProviderPreset(rawValue: s.aiProviderPreset) ?? .custom
+        aiBaseURL = s.aiBaseURL
+        aiModelName = s.aiModelName
+        aiVisionModelName = s.aiVisionModelName
+        if aiEnabled { refreshAIKey() }
+    }
+
+    func applyAIPreset(_ selected: AIProviderPreset) {
+        aiPreset = selected
+        Settings.shared.aiProviderPreset = selected.rawValue
+        guard let values = selected.defaults else { return }
+        isApplyingAIPreset = true
+        aiBaseURL = values.url
+        aiModelName = values.model
+        isApplyingAIPreset = false
+    }
+
+    private func markCustomAIPreset() {
+        guard !isApplyingAIPreset, aiPreset != .custom else { return }
+        applyAIPreset(.custom)
+    }
+
+    private func refreshAIKey() {
+        let origin = AIClient.credentialOrigin(for: aiBaseURL)
+        guard origin != aiKeyOrigin else { return }
+        aiKeyOrigin = origin
+        isLoadingAIKey = true
+        defer { isLoadingAIKey = false }
+        do {
+            aiAPIKey = try origin.map { try AIKeychain.load(for: $0) } ?? ""
+            aiKeyError = nil
+        } catch {
+            aiAPIKey = ""
+            aiKeyError = error.localizedDescription
+        }
+    }
+
+    private func resetAIConnectionTest() {
+        aiTest?.cancel()
+        aiTest = nil
+        aiTestState = .idle
+    }
+
+    func refreshAIEnabled() {
+        let enabled = Settings.shared.aiEnabled
+        if enabled != aiEnabled { aiEnabled = enabled }
+    }
+
+    @MainActor func testAIConnection() {
+        resetAIConnectionTest()
+        guard aiKeyError == nil else {
+            aiTestState = .failure(aiKeyError ?? "")
+            return
+        }
+        aiTestState = .testing
+        aiTest = Task { [weak self] in
+            do {
+                let duration = try await AIClient.testConnection()
+                guard !Task.isCancelled else { return }
+                self?.aiTestState = .success(duration)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.aiTestState = .failure(error.localizedDescription)
+            }
+        }
     }
 
     func refreshLoginStatus() {
@@ -77,10 +220,12 @@ final class SettingsModel: ObservableObject {
 
 struct SettingsView: View {
     @ObservedObject var model: SettingsModel
+    @State private var showAPIKey = false
 
     var body: some View {
         Form {
             storageLocationSection
+            aiSection
 
             Section {
                 Toggle("共享屏幕或录屏时隐藏悬浮窗", isOn: $model.hideInScreenShare)
@@ -216,6 +361,7 @@ struct SettingsView: View {
             Section {
                 Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 6) {
                     shortcutRow("⌥⌘E", "划词捕获（存入今日笔记 / 弹窗）")
+                    if model.aiEnabled { shortcutRow("⌥⌘I", "划词问 AI") }
                     shortcutRow("⌥⌘T", "打开今日笔记")
                     shortcutRow("⌥⌘N", "新建笔记")
                     shortcutRow("⌥⌘H", "显示 / 隐藏全部笔记")
@@ -232,9 +378,90 @@ struct SettingsView: View {
         .onReceive(NotificationCenter.default.publisher(for: Settings.didChange)) { _ in
             model.refreshDefaultTypography()
             model.refreshNotesDirectory()
+            model.refreshAIEnabled()
             if model.hideInScreenShare != Settings.shared.hideInScreenShare {
                 model.hideInScreenShare = Settings.shared.hideInScreenShare
             }
+        }
+    }
+
+    private var aiSection: some View {
+        Section {
+            Toggle("开启 AI 功能", isOn: $model.aiEnabled)
+            if model.aiEnabled {
+                Picker("服务商预设", selection: Binding(get: { model.aiPreset }, set: model.applyAIPreset)) {
+                    ForEach(AIProviderPreset.allCases, id: \.self) { preset in
+                        Text(preset.label).tag(preset)
+                    }
+                }
+                TextField("接口地址", text: $model.aiBaseURL, prompt: Text("https://api.openai.com/v1"))
+                    .accessibilityIdentifier("AIBaseURL")
+                LabeledContent("API Key") {
+                    HStack(spacing: 6) {
+                        Group {
+                            if showAPIKey {
+                                TextField("API Key", text: $model.aiAPIKey, prompt: Text("本机 Ollama 可留空"))
+                            } else {
+                                SecureField("API Key", text: $model.aiAPIKey, prompt: Text("本机 Ollama 可留空"))
+                            }
+                        }
+                        .labelsHidden()
+                        .accessibilityIdentifier("AIAPIKey")
+                        Button {
+                            showAPIKey.toggle()
+                        } label: {
+                            Image(systemName: showAPIKey ? "eye.slash" : "eye")
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(showAPIKey ? "隐藏 API Key" : "显示 API Key")
+                        .help(showAPIKey ? "隐藏 API Key" : "显示 API Key")
+                    }
+                    .disabled(model.aiKeyOrigin == nil)
+                }
+                if let error = model.aiKeyError {
+                    Label(error, systemImage: "exclamationmark.circle")
+                        .font(.caption).foregroundStyle(.red)
+                }
+                TextField("模型名称", text: $model.aiModelName, prompt: Text("gpt-4o-mini"))
+                    .accessibilityIdentifier("AIModelName")
+                TextField("识图模型（可选）", text: $model.aiVisionModelName, prompt: Text("留空时复用上方模型"))
+                    .accessibilityIdentifier("AIVisionModelName")
+                HStack(spacing: 8) {
+                    Button("测试连接") { model.testAIConnection() }
+                        .accessibilityIdentifier("AITestConnection")
+                        .disabled(isTestingAIConnection)
+                    aiTestStatus
+                }
+            } else {
+                Text("开启后可在钉图、划词、笔记编辑和今日整理中使用 AI 助手")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        } header: {
+            Label("AI 助手", systemImage: "sparkles")
+        }
+        .animation(.easeInOut(duration: 0.22), value: model.aiEnabled)
+        .onChange(of: model.aiEnabled) { _, enabled in if !enabled { showAPIKey = false } }
+        .onDisappear { showAPIKey = false }
+    }
+
+    private var isTestingAIConnection: Bool {
+        if case .testing = model.aiTestState { return true }
+        return false
+    }
+
+    @ViewBuilder private var aiTestStatus: some View {
+        switch model.aiTestState {
+        case .idle:
+            EmptyView()
+        case .testing:
+            ProgressView()
+                .controlSize(.small)
+            Text("测试中…").foregroundStyle(.secondary)
+        case .success(let duration):
+            Label("连接成功（\(duration)ms）", systemImage: "checkmark")
+                .foregroundStyle(.green)
+        case .failure(let error):
+            Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red)
         }
     }
 

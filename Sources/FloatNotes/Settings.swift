@@ -85,6 +85,7 @@ final class Settings {
 
     private init() {
         d.register(defaults: [
+            "aiEnabled": false,
             "coverMenuBar": false,
             "hideInScreenShare": false,
             "showFloatingBall": true,
@@ -101,6 +102,37 @@ final class Settings {
 
     private func notify() {
         NotificationCenter.default.post(name: Self.didChange, object: nil)
+    }
+
+    // MARK: - AI 助手
+
+    var aiEnabled: Bool {
+        get { d.bool(forKey: "aiEnabled") }
+        set {
+            guard newValue != aiEnabled else { return }
+            d.set(newValue, forKey: "aiEnabled")
+            notify()
+        }
+    }
+
+    var aiBaseURL: String {
+        get { d.string(forKey: "aiBaseURL") ?? "" }
+        set { d.set(newValue, forKey: "aiBaseURL") }
+    }
+
+    var aiModelName: String {
+        get { d.string(forKey: "aiModelName") ?? "" }
+        set { d.set(newValue, forKey: "aiModelName") }
+    }
+
+    var aiVisionModelName: String {
+        get { d.string(forKey: "aiVisionModelName") ?? "" }
+        set { d.set(newValue, forKey: "aiVisionModelName") }
+    }
+
+    var aiProviderPreset: String {
+        get { d.string(forKey: "aiProviderPreset") ?? "custom" }
+        set { d.set(newValue, forKey: "aiProviderPreset") }
     }
 
     // MARK: - 置顶层级

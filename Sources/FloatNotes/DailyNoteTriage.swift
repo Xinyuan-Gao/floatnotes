@@ -1,15 +1,19 @@
-import AppKit
+import Foundation
 
 /// 今日笔记里的一条摘录
 struct DailyEntry: Identifiable, Hashable {
-    let raw: String        // 完整原始块（含 ## 标题行）
-    let heading: String    // "## 10:57 · 标题"
-    let time: String       // "10:57"，没有则为空
+    struct ID: Hashable {
+        let raw: String
+        let occurrence: Int
+    }
+
+    let id: ID
+    var raw: String { id.raw }
+    let heading: String
+    let time: String
     let title: String
     let url: String?
     let preview: String
-
-    var id: String { raw }
 }
 
 struct ParsedDaily {
@@ -17,162 +21,267 @@ struct ParsedDaily {
     var entries: [DailyEntry] = []
 }
 
-/// 今日笔记的解析与归档。
-///
-/// 今日笔记本质是一个「收件箱」：读文章时往里丢，读完再逐条归档到主题笔记。
-/// 归档会把条目从今日笔记**移走**（收件箱清空），并在目标笔记里保留
-/// 日期与时间的出处信息。
 enum DailyNoteTriage {
-
-    // MARK: - 解析
-
-    static func parse(_ content: String) -> ParsedDaily {
-        var result = ParsedDaily()
-        var headerLines: [String] = []
-        var current: [String] = []
-        var inEntries = false
-
-        func flush() {
-            guard !current.isEmpty else { return }
-            let raw = current.joined(separator: "\n")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            current = []
-            guard !raw.isEmpty, let e = makeEntry(raw) else { return }
-            result.entries.append(e)
-        }
-
-        for line in content.split(separator: "\n", omittingEmptySubsequences: false) {
-            let l = String(line)
-            if l.hasPrefix("## ") {
-                if !inEntries {
-                    result.header = headerLines.joined(separator: "\n")
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    inEntries = true
-                }
-                flush()
-                current.append(l)
-            } else if inEntries {
-                current.append(l)
-            } else {
-                headerLines.append(l)
-            }
-        }
-        flush()
-        return result
+    private struct Section {
+        let entry: DailyEntry
+        let range: Range<String.Index>
     }
 
-    private static func makeEntry(_ raw: String) -> DailyEntry? {
-        let lines = raw.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        guard let heading = lines.first, heading.hasPrefix("## ") else { return nil }
+    static func parse(_ content: String) -> ParsedDaily {
+        let sections = sections(in: content)
+        let end = sections.first?.range.lowerBound ?? content.endIndex
+        let header = content[..<end].trimmingCharacters(in: .whitespacesAndNewlines)
+        return ParsedDaily(header: header, entries: sections.map(\.entry))
+    }
 
-        let rest = String(heading.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+    private static func sections(in content: String) -> [Section] {
+        let headings = content.split(separator: "\n", omittingEmptySubsequences: false)
+            .filter { $0.hasPrefix("## ") }.map(\.startIndex)
+        var counts: [String: Int] = [:]
+        return headings.enumerated().compactMap { index, start in
+            let end = index + 1 < headings.count ? headings[index + 1] : content.endIndex
+            let range = start..<end
+            let raw = content[range].trimmingCharacters(in: .whitespacesAndNewlines)
+            let occurrence = counts[raw, default: 0]
+            counts[raw] = occurrence + 1
+            return makeEntry(raw, occurrence: occurrence).map { Section(entry: $0, range: range) }
+        }
+    }
+
+    private static func makeEntry(_ raw: String, occurrence: Int) -> DailyEntry? {
+        let lines = raw.split(separator: "\n", omittingEmptySubsequences: false)
+        guard let heading = lines.first, heading.hasPrefix("## ") else { return nil }
+        let rest = heading.dropFirst(3).trimmingCharacters(in: .whitespaces)
         var time = ""
         var title = rest
-        if let r = rest.range(of: " · ") {
-            time = String(rest[rest.startIndex..<r.lowerBound])
-            title = String(rest[r.upperBound...])
+        if let marker = rest.range(of: " · ") {
+            time = String(rest[..<marker.lowerBound])
+            title = String(rest[marker.upperBound...])
         }
 
         let body = lines.dropFirst().joined(separator: "\n")
-        return DailyEntry(raw: raw, heading: heading, time: time, title: title,
-                          url: firstURL(in: body), preview: makePreview(body))
+        return DailyEntry(id: .init(raw: raw, occurrence: occurrence), heading: String(heading),
+                          time: time, title: title, url: firstURL(in: body), preview: makePreview(body))
     }
 
-    /// 从 `[文字](https://...)` 里取出 URL
     private static func firstURL(in body: String) -> String? {
-        guard let r = body.range(of: "](http") else { return nil }
-        let start = body.index(r.lowerBound, offsetBy: 2)
+        guard let range = body.range(of: "](http") else { return nil }
+        let start = body.index(range.lowerBound, offsetBy: 2)
         guard let end = body[start...].firstIndex(of: ")") else { return nil }
-        let url = String(body[start..<end])
-        return url.hasPrefix("http") ? url : nil
+        return String(body[start..<end])
     }
 
     private static func makePreview(_ body: String) -> String {
-        var parts: [String] = []
-        for line in body.split(separator: "\n") {
-            var t = String(line).trimmingCharacters(in: .whitespaces)
-            guard t.hasPrefix(">") else { continue }
-            t = String(t.dropFirst()).trimmingCharacters(in: .whitespaces)
-            // 去掉常见 markdown 标记，预览更干净
-            for marker in ["**", "`", "*", "__"] {
-                t = t.replacingOccurrences(of: marker, with: "")
-            }
-            if !t.isEmpty { parts.append(t) }
+        let parts = body.split(separator: "\n").compactMap { line -> String? in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix(">") else { return nil }
+            var text = trimmed.dropFirst().trimmingCharacters(in: .whitespaces)
+            for marker in ["**", "`", "*", "__"] { text = text.replacingOccurrences(of: marker, with: "") }
+            return text.isEmpty ? nil : text
         }
         let joined = parts.joined(separator: " ")
         return joined.count > 90 ? String(joined.prefix(90)) + "…" : joined
     }
 
-    // MARK: - 归档
+    struct ArchiveGroup {
+        let entries: [DailyEntry]
+        let targetID: String
+        let allowsCreation: Bool
+        var requiresNew = false
+    }
 
     struct ArchiveResult {
-        var moved: Int
+        var moved = 0
         var failed: Int
-        var targetID: String
+        let targetID: String
+        var message: String? = nil
+        var movedIDs: Set<DailyEntry.ID> = []
     }
 
-    /// 把条目从今日笔记移到目标笔记
-    @discardableResult
-    static func archive(entries: [DailyEntry],
-                        from dailyID: String,
-                        to targetID: String,
-                        dateString: String) -> ArchiveResult {
-        let store = NoteStore.shared
-        store.flush()   // 先把编辑器里没落盘的输入写下去，否则会被覆盖
+    /// 局部复制已经落盘时，记录两篇笔记的原始与预期状态。恢复仅处理这两份确切的版本。
+    private struct PendingArchive: Codable {
+        let dailyID: String
+        let targetID: String
+        let originalDaily: String
+        let updatedDaily: String
+        let originalTarget: String?
+        let updatedTarget: String
+    }
 
-        // 1) 从今日笔记里摘掉这些块
-        var daily = store.load(dailyID)
-        var moved = 0
-        for e in entries {
-            if daily.contains(e.raw) {
-                daily = removeBlock(e.raw, from: daily)
-                moved += 1
+    static func pendingNoteIDs() -> Set<String> {
+        let path = NoteStore.shared.root.appendingPathComponent(".floatnotes-pending-archive.json")
+        guard let data = try? Data(contentsOf: path),
+              let pending = try? JSONDecoder().decode(PendingArchive.self, from: data),
+              validID(pending.dailyID), validID(pending.targetID) else { return [] }
+        return [pending.dailyID, pending.targetID]
+    }
+
+    private enum ArchiveError: LocalizedError {
+        case invalidTarget
+        case sourceChanged
+        case recovery
+        case writeTarget
+        case writeDaily
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidTarget: return "归档目标无效或已被移走。"
+            case .sourceChanged: return "今日笔记已改动，请重新核对选中的条目。"
+            case .recovery: return "上次归档尚未完成，请检查今日笔记和目标笔记后重试。"
+            case .writeTarget: return "目标笔记写入失败，原摘录已保留。"
+            case .writeDaily: return "今日笔记写入失败，原摘录已保留。"
             }
         }
-        let okDaily = store.replaceAll(dailyID, with: daily)
-
-        // 2) 追加到目标笔记（标题带上日期，保留出处）
-        var addition = ""
-        for e in entries {
-            addition += reheaded(e, dateString: dateString) + "\n"
-        }
-        let okTarget = store.appendText(addition, to: targetID)
-
-        return ArchiveResult(moved: moved,
-                             failed: (okDaily && okTarget) ? 0 : entries.count,
-                             targetID: targetID)
     }
 
-    /// 追加内容到目标笔记时，把 "## 10:57 · 标题" 改成 "## 2026-09-18 10:57 · 标题"
-    private static func reheaded(_ e: DailyEntry, dateString: String) -> String {
-        let newHeading: String
-        if e.time.isEmpty {
-            newHeading = "## \(dateString) · \(e.title)"
-        } else {
-            newHeading = "## \(dateString) \(e.time) · \(e.title)"
-        }
-        let body = e.raw
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .dropFirst()
-            .joined(separator: "\n")
-        return newHeading + "\n" + body
+    @discardableResult
+    static func archive(entries: [DailyEntry], from dailyID: String, to targetID: String,
+                        dateString: String) -> ArchiveResult {
+        archive(groups: [.init(entries: entries, targetID: targetID, allowsCreation: true)],
+                from: dailyID, dateString: dateString)[0]
     }
 
-    /// 从今日笔记里删掉若干条目（删除功能用）
+    static func archive(groups: [ArchiveGroup], from dailyID: String, dateString: String,
+                        reviewedCounts: [String: Int]? = nil) -> [ArchiveResult] {
+        let store = NoteStore.shared
+        let journal = store.root.appendingPathComponent(".floatnotes-pending-archive.json")
+        var results: [ArchiveResult] = []
+
+        // Keep each item's identity through the batch even when an earlier group removed one
+        // of two byte-identical excerpts and changed their occurrence numbers on disk.
+        var remainingIDs: [DailyEntry.ID] = []
+        var eligibleIDs: Set<DailyEntry.ID> = []
+        var expectedDaily: String?
+        for group in groups {
+            var result = ArchiveResult(failed: group.entries.count, targetID: group.targetID)
+            do {
+                guard validID(dailyID), validID(group.targetID), group.targetID != dailyID else {
+                    throw ArchiveError.invalidTarget
+                }
+                guard try recover(journal, store: store) else { throw ArchiveError.recovery }
+                guard store.flushPendingWrite(for: dailyID), store.flushPendingWrite(for: group.targetID),
+                      let daily = try readNote(dailyID, store: store) else { throw ArchiveError.writeDaily }
+                if let expectedDaily, expectedDaily != daily { throw ArchiveError.sourceChanged }
+                let sections = sections(in: daily)
+                if expectedDaily == nil {
+                    remainingIDs = sections.map(\.entry.id)
+                    let diskCounts = Dictionary(grouping: remainingIDs, by: \.raw).mapValues(\.count)
+                    eligibleIDs = Set(remainingIDs.filter { id in
+                        reviewedCounts.map { $0[id.raw] == diskCounts[id.raw] } ?? true
+                    })
+                }
+                expectedDaily = daily
+                let requestedIDs = Set(group.entries.map(\.id))
+                let matched = zip(sections, remainingIDs).filter {
+                    requestedIDs.contains($0.1) && eligibleIDs.contains($0.1)
+                }
+                guard !matched.isEmpty else { throw ArchiveError.sourceChanged }
+                let originalTarget = try readNote(group.targetID, store: store)
+                guard originalTarget != nil || group.allowsCreation else { throw ArchiveError.invalidTarget }
+                guard !group.requiresNew || originalTarget == nil else { throw ArchiveError.invalidTarget }
+
+                var target = originalTarget ?? ""
+                if target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    target = "# \(group.targetID)\n"
+                }
+                if !target.hasSuffix("\n") { target += "\n" }
+                target += "\n" + matched.map { reheaded($0.0.entry, dateString: dateString) }
+                    .joined(separator: "\n\n") + "\n"
+
+                let cleaned = removing(matched.map(\.0), from: daily)
+                let pending = PendingArchive(dailyID: dailyID, targetID: group.targetID, originalDaily: daily,
+                                             updatedDaily: cleaned, originalTarget: originalTarget, updatedTarget: target)
+                try commit(pending, journal: journal, store: store)
+                expectedDaily = cleaned
+                result.movedIDs = Set(matched.map(\.1))
+                remainingIDs.removeAll { result.movedIDs.contains($0) }
+                result.moved = matched.count
+                result.failed -= matched.count
+                if result.failed > 0 { result.message = ArchiveError.sourceChanged.localizedDescription }
+            } catch {
+                result.message = error.localizedDescription
+            }
+            results.append(result)
+        }
+        return results
+    }
+
+    private static func commit(_ pending: PendingArchive, journal: URL, store: NoteStore) throws {
+        guard try readNote(pending.dailyID, store: store) == pending.originalDaily,
+              try readNote(pending.targetID, store: store) == pending.originalTarget else {
+            throw ArchiveError.sourceChanged
+        }
+        try JSONEncoder().encode(pending).write(to: journal, options: .atomic)
+
+        guard store.replaceAll(pending.targetID, with: pending.updatedTarget) else {
+            _ = try? recover(journal, store: store)
+            throw ArchiveError.writeTarget
+        }
+        guard (try? readNote(pending.dailyID, store: store)) == pending.originalDaily,
+              store.replaceAll(pending.dailyID, with: pending.updatedDaily) else {
+            guard (try? recover(journal, store: store)) == true else { throw ArchiveError.recovery }
+            throw ArchiveError.writeDaily
+        }
+        try? FileManager.default.removeItem(at: journal)
+    }
+
+    private static func recover(_ journal: URL, store: NoteStore) throws -> Bool {
+        let files = FileManager.default
+        guard files.fileExists(atPath: journal.path) else { return true }
+        let pending = try JSONDecoder().decode(PendingArchive.self, from: Data(contentsOf: journal))
+        guard validID(pending.dailyID), validID(pending.targetID), pending.dailyID != pending.targetID,
+              store.flushPendingWrite(for: pending.dailyID), store.flushPendingWrite(for: pending.targetID) else { return false }
+        let daily = try readNote(pending.dailyID, store: store)
+        let target = try readNote(pending.targetID, store: store)
+
+        if daily == pending.originalDaily, target == pending.updatedTarget {
+            if let before = pending.originalTarget {
+                guard store.replaceAll(pending.targetID, with: before) else { return false }
+            } else {
+                store.delete(pending.targetID)
+                guard try readNote(pending.targetID, store: store) == nil else { return false }
+            }
+        } else if !(daily == pending.originalDaily && target == pending.originalTarget)
+                    && !(daily == pending.updatedDaily && target == pending.updatedTarget) {
+            return false
+        }
+        try files.removeItem(at: journal)
+        return true
+    }
+
+    private static func validID(_ id: String) -> Bool {
+        let invalid = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "/:\\"))
+        return !id.isEmpty && !id.hasPrefix(".") && id.rangeOfCharacter(from: invalid) == nil
+    }
+
+    private static func readNote(_ id: String, store: NoteStore) throws -> String? {
+        guard validID(id) else { throw ArchiveError.invalidTarget }
+        let file = store.url(for: id)
+        guard FileManager.default.fileExists(atPath: file.path) else { return nil }
+        let attributes = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard attributes.isRegularFile == true, attributes.isSymbolicLink != true else { throw ArchiveError.invalidTarget }
+        return try String(contentsOf: file, encoding: .utf8)
+    }
+
+    private static func reheaded(_ entry: DailyEntry, dateString: String) -> String {
+        let date = entry.time.isEmpty ? dateString : "\(dateString) \(entry.time)"
+        let body = entry.raw.split(separator: "\n", omittingEmptySubsequences: false).dropFirst().joined(separator: "\n")
+        return "## \(date) · \(entry.title)\n" + body
+    }
+
     static func remove(entries: [DailyEntry], from content: String) -> String {
-        var result = content
-        for e in entries { result = removeBlock(e.raw, from: result) }
-        return result
+        let ids = Set(entries.map(\.id))
+        return removing(sections(in: content).filter { ids.contains($0.entry.id) }, from: content)
     }
 
-    private static func removeBlock(_ raw: String, from content: String) -> String {
-        guard let r = content.range(of: raw) else { return content }
-        var result = content
-        result.removeSubrange(r)
-        while result.contains("\n\n\n") {
-            result = result.replacingOccurrences(of: "\n\n\n", with: "\n\n")
+    private static func removing(_ sections: [Section], from content: String) -> String {
+        var result = ""
+        var cursor = content.startIndex
+        for section in sections {
+            result += content[cursor..<section.range.lowerBound]
+            cursor = section.range.upperBound
         }
-        if !result.hasSuffix("\n") { result += "\n" }
+        result += content[cursor...]
         return result
     }
 }

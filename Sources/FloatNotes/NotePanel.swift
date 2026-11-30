@@ -22,6 +22,28 @@ enum PanelLevel: String, CaseIterable {
 /// 笔记窗口支持单窗置顶、跨 Space，点击时不激活本 App。
 final class NotePanel: NSPanel {
 
+    enum AICommand: Int, CaseIterable {
+        case summary, outline, checklist, question
+
+        var title: String {
+            switch self {
+            case .summary: return "生成全文摘要"
+            case .outline: return "整理结构大纲"
+            case .checklist: return "提取行动待办"
+            case .question: return "针对这篇笔记提问…"
+            }
+        }
+
+        var prompt: String? {
+            switch self {
+            case .summary: return "生成全文摘要。概括主题、关键事实与结论，保持准确精炼。"
+            case .outline: return "整理结构大纲。按主题和层级输出 Markdown 大纲，保留笔记的关键信息。"
+            case .checklist: return "提取行动待办，每项以标准 Markdown 的 - [ ] 开头。只输出清单，不加代码围栏，不编造任务。"
+            case .question: return nil
+            }
+        }
+    }
+
     // 必须为 true，否则无法输入文字
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
@@ -30,6 +52,7 @@ final class NotePanel: NSPanel {
     private let header = NoteHeaderView(frame: .zero)
     private(set) var editorView: WebEditorView?
     private(set) var isFormatBarOpen = false
+    var onAIRequest: ((AICommand, NSRect) -> Void)?
 
     private static let expandedMinimum = NSSize(width: 280, height: 180)
     static let collapsedHeight: CGFloat = 30
@@ -100,6 +123,8 @@ final class NotePanel: NSPanel {
     }
 
     func toggleFormatBar() { setFormatBarOpen(!isFormatBarOpen) }
+
+    func updateAIControls() { header.updateAIControls() }
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown, event.keyCode == 53,
@@ -204,6 +229,7 @@ final class NotePanel: NSPanel {
 private final class NoteHeaderView: NSView {
     private weak var panel: NotePanel?
     private let titleLabel = NSTextField(labelWithString: "")
+    private let aiButton = NoteHeaderButton()
     private let formatBarButton = FormatBarButton()
     private let pinButton = NoteHeaderButton()
     private let collapseButton = NoteHeaderButton()
@@ -217,6 +243,12 @@ private final class NoteHeaderView: NSView {
         titleLabel.lineBreakMode = .byTruncatingTail
         addSubview(titleLabel)
 
+        aiButton.target = self
+        aiButton.action = #selector(showNoteAI(_:))
+        aiButton.refusesFirstResponder = true
+        aiButton.setSymbol("sparkles", label: "全文 AI 助手", pointSize: 12)
+        aiButton.setAccessibilityIdentifier("NoteFullAI")
+        aiButton.contentTintColor = .controlAccentColor
         formatBarButton.target = self
         formatBarButton.action = #selector(toggleFormatBar)
         formatBarButton.setButtonType(.toggle)
@@ -227,7 +259,7 @@ private final class NoteHeaderView: NSView {
         pinButton.setButtonType(.toggle)
         collapseButton.target = self
         collapseButton.action = #selector(toggleCollapse)
-        for button in [formatBarButton, pinButton, collapseButton] {
+        for button in [aiButton, formatBarButton, pinButton, collapseButton] {
             button.isBordered = false
             button.imagePosition = .imageOnly
             addSubview(button)
@@ -244,6 +276,7 @@ private final class NoteHeaderView: NSView {
         guard let panel else { return }
         let pinned = panel.isPinnedOnTop
         let collapsed = panel.isCollapsed
+        updateAIControls()
         formatBarButton.state = panel.isFormatBarOpen && !collapsed ? .on : .off
         formatBarButton.isEnabled = !collapsed
         formatBarButton.updateTint()
@@ -254,6 +287,13 @@ private final class NoteHeaderView: NSView {
         collapseButton.setSymbol(collapsed ? "chevron.down" : "chevron.up",
                                  label: collapsed ? "展开笔记" : "收起笔记")
         collapseButton.contentTintColor = .secondaryLabelColor
+    }
+
+    func updateAIControls() {
+        let hidden = panel?.isCollapsed != false || !Settings.shared.aiEnabled
+        guard aiButton.isHidden != hidden else { return }
+        aiButton.isHidden = hidden
+        needsLayout = true
     }
 
     override func layout() {
@@ -268,9 +308,12 @@ private final class NoteHeaderView: NSView {
         let formatWidth: CGFloat = 32
         formatBarButton.frame = NSRect(x: pinButton.frame.minX - formatWidth - 2, y: y,
                                        width: formatWidth, height: height)
+        aiButton.frame = NSRect(x: formatBarButton.frame.minX - buttonWidth - 2, y: y,
+                                width: buttonWidth, height: height)
         let leading: CGFloat = 33      // 给系统关闭按钮留出空间
+        let firstButtonX = aiButton.isHidden ? formatBarButton.frame.minX : aiButton.frame.minX
         titleLabel.frame = NSRect(x: leading, y: (bounds.height - 16) / 2,
-                                  width: max(0, formatBarButton.frame.minX - leading - 6), height: 16)
+                                  width: max(0, firstButtonX - leading - 6), height: 16)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -338,6 +381,23 @@ private final class NoteHeaderView: NSView {
     @objc private func toggleCollapse() { panel?.toggleCollapse() }
 
     @objc private func toggleFormatBar() { panel?.toggleFormatBar() }
+
+    @objc private func showNoteAI(_ sender: NSButton) {
+        guard let panel, !panel.isCollapsed, Settings.shared.aiEnabled else { return }
+        let menu = NSMenu()
+        for command in NotePanel.AICommand.allCases {
+            let item = menu.addItem(withTitle: command.title, action: #selector(askNoteAI(_:)), keyEquivalent: "")
+            item.tag = command.rawValue
+            item.target = self
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: sender.bounds.minX, y: sender.bounds.minY), in: sender)
+    }
+
+    @objc private func askNoteAI(_ item: NSMenuItem) {
+        guard let panel, let command = NotePanel.AICommand(rawValue: item.tag) else { return }
+        let anchor = panel.convertToScreen(aiButton.convert(aiButton.bounds, to: nil))
+        panel.onAIRequest?(command, anchor)
+    }
 }
 
 private class NoteHeaderButton: NSButton {

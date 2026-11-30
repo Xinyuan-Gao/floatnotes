@@ -122,6 +122,7 @@ final class PinnedImageView: NSView {
         toolbar.onOptions = { [weak self] options in self?.applyOptions(options) }
         toolbar.onUndo = { [weak self] in self?.undoAnnotation() }
         toolbar.onOCR = { [weak self] in self?.recognizeAndCopy() }
+        toolbar.onAI = { [weak self] in self?.askAI() }
         toolbar.onInsert = { [weak self] in self?.insertInNote() }
         toolbar.onCopy = { [weak self] in self?.copy(nil) }
         toolbar.onOverflow = { [weak self] button in self?.showActions(button) }
@@ -562,11 +563,12 @@ final class PinnedImageView: NSView {
         addCursorRect(bounds, cursor: cursor)
     }
 
-    private func updateToolbar() {
+    fileprivate func updateToolbar() {
         let options = textSession?.options ?? selectedIndex.map { annotations[$0].options }
             ?? activeTool.map { preferredOptions(for: $0) }
         let canUndo = textSession.map { $0.editor.undoManager?.canUndo == true } ?? !history.isEmpty
-        toolbar?.update(tool: activeTool, options: options, canUndo: canUndo, isWorking: isWorking)
+        toolbar?.update(tool: activeTool, options: options, canUndo: canUndo, isWorking: isWorking,
+                        aiEnabled: Settings.shared.aiEnabled)
     }
 
     private func updateToolbarVisibility() {
@@ -713,6 +715,37 @@ final class PinnedImageView: NSView {
     @objc fileprivate func recognizeAndCopy() { recognize(.copy) }
     @objc private func recognizeAndAppend() { recognize(.appendToNote) }
 
+    @objc private func askAI() {
+        guard Settings.shared.aiEnabled else { return }
+        finishText(commit: true)
+        guard let composite = compositedImage else {
+            CaptureToast.shared.show("无法准备钉图，请重试", accent: .systemRed)
+            return
+        }
+        let root = NoteStore.shared.root
+        func canSave() -> Bool {
+            guard NoteStore.shared.root == root else {
+                CaptureToast.shared.show("笔记目录已更改，请重新打开问 AI", accent: .systemOrange)
+                return false
+            }
+            return true
+        }
+        AIPopupPanel.show(title: "钉图 · 问 AI", context: "请分析这张用户截取并标注的图片。标注是理解重点的线索。",
+                          image: composite, anchor: window?.frame, prompts: [
+            .init(title: "讲解这张图", text: "讲解这张图，说明标注圈出的重点。"),
+            .init(title: "翻译图中内容", text: "翻译图中内容，保留原有层次。"),
+            .init(title: "拆解公式 / 代码", text: "逐步拆解图中的公式或代码，解释关键步骤。"),
+            .init(title: "提炼要点", text: "提炼图片里的关键信息和行动要点。")
+        ], actions: [
+            .init(title: "仅存文字") { answer in
+                if canSave() { ImageOCR.appendAIAnswerToNote(answer) }
+            },
+            .init(title: "连图带解存进笔记") { answer in
+                if canSave() { ImageOCR.insertImage(composite, caption: answer) }
+            }
+        ])
+    }
+
     private func recognize(_ action: ImageOCR.Action) {
         guard !isWorking else { return }
         guard let original else {
@@ -763,6 +796,7 @@ final class PinnedImageView: NSView {
         menu.addItem(.separator())
         add("识别文字并复制  ⌘T", action: #selector(recognizeAndCopy), enabled: !isWorking)
         add("识别文字并存入笔记", action: #selector(recognizeAndAppend), enabled: !isWorking)
+        if Settings.shared.aiEnabled { add("✨ 问 AI", action: #selector(askAI)) }
         add("存进笔记", action: #selector(insertInNote), enabled: !isWorking)
         add("复制图片  ⌘C", action: #selector(copy(_:)))
         add("存储为 PNG…  ⌘S", action: #selector(saveAction))
@@ -791,7 +825,7 @@ final class PinnedImageManager {
 
     private init() {
         NotificationCenter.default.addObserver(forName: Settings.didChange, object: nil, queue: .main) { [weak self] _ in
-            self?.applySharingType()
+            self?.applySettings()
         }
     }
 
@@ -840,9 +874,12 @@ final class PinnedImageManager {
         index >= 0 && index < panels.count ? panels[index] : nil
     }
 
-    private func applySharingType() {
+    private func applySettings() {
         let sharing = Settings.shared.windowSharingType
-        for panel in panels { panel.sharingType = sharing }
+        for panel in panels {
+            panel.sharingType = sharing
+            (panel.contentView as? PinnedImageView)?.updateToolbar()
+        }
     }
 
     // MARK: 尺寸与摆放

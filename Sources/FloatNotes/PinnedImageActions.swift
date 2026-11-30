@@ -71,7 +71,7 @@ extension ImageOCR {
     }
 
     /// Accepts the native-resolution composite, including any visible annotations.
-    static func insertImage(_ image: CGImage, completion: (() -> Void)? = nil) {
+    static func insertImage(_ image: CGImage, caption: String? = nil, completion: (() -> Void)? = nil) {
         guard let target = Destination() else {
             report("正在切换笔记目录，请稍后重试", accent: .systemOrange, completion: completion)
             return
@@ -89,9 +89,32 @@ extension ImageOCR {
                     report("无法保存钉图附件，请检查存储位置", accent: .systemRed, completion: completion)
                     return
                 }
-                append("![钉图](attachments/\(name))", to: target, attachmentName: name, completion: completion)
+                let imageLink = "![钉图](attachments/\(name))"
+                let markup = caption.map { aiMarkup($0, imageLink: imageLink, target: target) } ?? imageLink
+                append(markup,
+                       to: target, attachmentName: name, completion: completion)
             }
         }
+    }
+
+    static func appendAIAnswerToNote(_ answer: String) {
+        guard let target = Destination() else {
+            report("正在切换笔记目录，请稍后重试", accent: .systemOrange, completion: nil)
+            return
+        }
+        append(aiMarkup(answer, imageLink: nil, target: target), to: target, completion: nil)
+    }
+
+    private static func aiMarkup(_ answer: String, imageLink: String?, target: Destination) -> String {
+        let image = imageLink.map { $0 + "\n\n" } ?? ""
+        guard target.displayTitle == "今日笔记" else { return image + "**AI 解读**\n\n" + answer }
+        // One pin is one item in triage, even when the answer contains level-two headings.
+        let clock = DateFormatter()
+        clock.dateFormat = "HH:mm"
+        let time = clock.string(from: Date())
+        let quote = answer.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { $0.isEmpty ? ">" : "> \($0)" }.joined(separator: "\n")
+        return "## \(time) · 钉图 AI\n\n" + image + "**AI 解读**\n\n" + quote
     }
 
     private static func append(_ markdown: String, to target: Destination, attachmentName: String? = nil,

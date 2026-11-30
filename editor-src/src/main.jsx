@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
+import { blockToNode, inlineContentToNodes } from "@blocknote/core";
 import { useCreateBlockNote } from "@blocknote/react";
 import { BlockNoteView } from "@blocknote/mantine";
 import { zh } from "@blocknote/core/locales";
@@ -221,6 +222,27 @@ async function serializeMarkdown(editor) {
   const [doc, store, prefix] = withInlineTokens(editor.document);
   const markdown = await editor.blocksToMarkdownLossy(doc);
   return expandInlineTokens(markdown || "", store, prefix);
+}
+
+async function parseEditorMarkdown(editor, markdown) {
+  const [withTokens, store, prefix] = extractInlineTokens(markdown);
+  const blocks = await editor.tryParseMarkdownToBlocks(withTokens) ?? [];
+  if (blocks.length) applyInlineTokens(blocks, store, prefix);
+  return blocks;
+}
+
+const AI_ACTIONS = [
+  ["summarize", "提炼要点"],
+  ["rewrite", "润色改写"],
+  ["translate", "中英互译"],
+  ["explain", "解释概念"],
+  ["checklist", "转为待办清单"],
+  ["custom", "自由指令…"],
+];
+
+function selectedText(editor) {
+  const { doc, selection } = editor._tiptapEditor.state;
+  return !selection.empty && doc.textBetween(selection.from, selection.to, "\n").trim();
 }
 
 const markdownParser = unified().use(remarkParse).use(remarkGfm).freeze();
@@ -457,7 +479,7 @@ function FormatPopover({ kind, anchor, dark, toolbarPosition, popoverRef, childr
     : kind === "typography" ? " fn-format-typography fn-text-style-panel" : "";
   const label = {
     textColor: "字色选项", backgroundColor: "高亮选项", block: "段落字样选项",
-    language: "代码语言选项", typography: "字体与字号",
+    language: "代码语言选项", typography: "字体与字号", ai: "选字 AI 指令",
   }[kind];
 
   return createPortal(
@@ -595,9 +617,12 @@ function TextStylePanel({ slot, showCodeHint, textStyles, editable, onSelectSlot
   );
 }
 
-function FormatToolbar({ editor, dark, textStyles, onTextStyleChange, selection, onPin }) {
+function FormatToolbar({ editor, dark, textStyles, onTextStyleChange, selection, onPin,
+                         aiEnabled, onAskAI }) {
   const floating = Boolean(selection);
-  const [context, setContext] = useState({ block: null, singleBlock: true, active: {}, editable: editor.isEditable });
+  const [context, setContext] = useState({
+    block: null, singleBlock: true, active: {}, editable: editor.isEditable, hasSelection: false,
+  });
   const [menu, setMenu] = useState(null);
   const toolbarRef = useRef(null);
   const popoverRef = useRef(null);
@@ -609,6 +634,7 @@ function FormatToolbar({ editor, dark, textStyles, onTextStyleChange, selection,
       ...getFormattingContext(editor),
       active: editor.getActiveStyles(),
       editable: editor.isEditable,
+      hasSelection: Boolean(selectedText(editor)),
     });
   }, [editor]);
 
@@ -618,6 +644,10 @@ function FormatToolbar({ editor, dark, textStyles, onTextStyleChange, selection,
     tiptap.on("transaction", update);
     return () => tiptap.off("transaction", update);
   }, [editor, update]);
+
+  useEffect(() => {
+    if ((!aiEnabled || !context.hasSelection) && menu?.kind === "ai") setMenu(null);
+  }, [aiEnabled, context.hasSelection, menu?.kind]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -689,7 +719,8 @@ function FormatToolbar({ editor, dark, textStyles, onTextStyleChange, selection,
 
   const separator = (group) => <span className="fn-format-separator" data-after={group} aria-hidden="true" />;
   return (
-    <div ref={toolbarRef} className={(floating ? "fn-toolbar" : "fn-dock") + (dark ? " dark" : "")}
+    <div ref={toolbarRef} className={(floating ? "fn-toolbar" : "fn-dock")
+         + (dark ? " dark" : "") + (aiEnabled ? " has-ai" : "")}
          role="toolbar" aria-label={floating ? "文字格式" : "字样与格式"}
          style={floating ? position ?? { visibility: "hidden", left: 0, top: 0 } : undefined}
          onMouseDown={(event) => event.preventDefault()}>
@@ -730,6 +761,14 @@ function FormatToolbar({ editor, dark, textStyles, onTextStyleChange, selection,
           {separator("colors")}
           <div className="fn-format-group">
             {trigger("typography", "字体与字号", "Aa")}
+          </div>
+        </>}
+        {aiEnabled && <>
+          {separator("ai-entry")}
+          <div className="fn-format-group" data-group="ai" role="group" aria-label="AI">
+            {trigger("ai", "选字 AI", "✨ AI", {
+              className: " fn-format-ai", disabled: !context.hasSelection,
+            })}
           </div>
         </>}
       </div>
@@ -773,6 +812,17 @@ function FormatToolbar({ editor, dark, textStyles, onTextStyleChange, selection,
           {(menu.kind === "textColor" || menu.kind === "backgroundColor") && (
             <FormatPalette kind={menu.kind} active={active}
                            onSelect={(value) => applyAndClose(() => editor.addStyles({ [menu.kind]: value }))} />
+          )}
+          {aiEnabled && menu.kind === "ai" && (
+            <div className="fn-format-options">
+              {AI_ACTIONS.map(([id, label]) => (
+                <FormatOption key={id} label={label} onClick={() => {
+                  const rect = menu.anchor.getBoundingClientRect();
+                  setMenu(null);
+                  onAskAI(id, rect);
+                }} />
+              ))}
+            </div>
           )}
         </FormatPopover>
       )}
@@ -831,6 +881,10 @@ function App() {
   const [themeMode, setThemeMode] = useState("auto");
   const dark = themeMode === "auto" ? systemDark : themeMode === "dark";
   const [formatBarVisible, setFormatBarVisible] = useState(false);
+  const [aiEnabled, setAIEnabled] = useState(false);
+  const aiEnabledRef = useRef(false);
+  const selectionSnapshot = useRef(null);
+  const selectionSequence = useRef(0);
   const [textStyles, setTextStyles] = useState(DEFAULT_TEXT_STYLES);
   const currentTextStyles = useRef(DEFAULT_TEXT_STYLES);
   const pendingSizes = useRef({});
@@ -877,6 +931,19 @@ function App() {
     syncTextStyles({ styles, fonts: value.fonts ?? [] });
   }, [syncTextStyles]);
 
+  function askSelectionAI(preset, rect) {
+    if (!aiEnabledRef.current || !editor.isEditable) return;
+    const text = selectedText(editor);
+    if (!text) return;
+    const { doc, selection } = editor._tiptapEditor.state;
+    const { from, to } = selection;
+    const blockId = editor.getSelection()?.blocks?.at(-1)?.id ?? getCursorBlock(editor)?.id;
+    const token = crypto.randomUUID?.() ?? `${Date.now()}-${++selectionSequence.current}`;
+    selectionSnapshot.current = { token, doc, from, to, blockId };
+    post({ type: "askSelectionAI", token, preset, text,
+      rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } });
+  }
+
   const emitChange = useCallback(async () => {
     if (loading.current) return;
     const revision = ++saveRevision.current;
@@ -902,10 +969,8 @@ function App() {
         loadInFlight.current = loadInFlight.current.then(async () => {
           try {
             // 还原样式后再更新编辑器，避免自动保存中间的占位符。
-            const [withTokens, store, prefix] = extractInlineTokens(markdown);
-            const blocks = await editor.tryParseMarkdownToBlocks(withTokens);
+            const blocks = await parseEditorMarkdown(editor, markdown);
             if (blocks?.length) {
-              applyInlineTokens(blocks, store, prefix);
               // 读取磁盘不是本地编辑，不应触发回写或标成待保存。
               loading.current = true;
               try {
@@ -913,8 +978,7 @@ function App() {
               } finally {
                 loading.current = false;
               }
-              log("已载入 " + blocks.length + " 个块"
-                  + (store.length ? "（含 " + store.length + " 处行内样式）" : ""));
+              log("已载入 " + blocks.length + " 个块");
             }
           } catch (e) {
             log("载入失败: " + e);
@@ -924,6 +988,66 @@ function App() {
       },
       exportNow() {
         void emitChange();
+      },
+      setAIEnabled(enabled) {
+        aiEnabledRef.current = Boolean(enabled);
+        if (!enabled) selectionSnapshot.current = null;
+        setAIEnabled(Boolean(enabled));
+      },
+      async readForAI() {
+        await Promise.all(activeUploads);
+        await loadInFlight.current;
+        while (aiEnabledRef.current) {
+          const doc = editor._tiptapEditor.state.doc;
+          const markdown = await serializeMarkdown(editor);
+          if (editor._tiptapEditor.state.doc === doc) return { status: "ok", markdown };
+        }
+        return { status: "disabled" };
+      },
+      async applyAIResult(markdown, placement, token, expiresAt) {
+        const tiptap = editor._tiptapEditor;
+        const target = token ? selectionSnapshot.current : null;
+        const valid = () => !token || (target && selectionSnapshot.current === target
+          && target.token === token && tiptap.state.doc === target.doc);
+        if (!aiEnabledRef.current || !editor.isEditable) return { status: "disabled" };
+        if (!valid()) return { status: "stale" };
+        await loadInFlight.current;
+        const fenced = /^\s*```(?:markdown|md)[ \t]*\r?\n([\s\S]+?)\r?\n```\s*$/i.exec(markdown);
+        const content = (fenced?.[1] ?? markdown).trim();
+        if (!content) return { status: "empty" };
+        const blocks = await parseEditorMarkdown(editor, content);
+        if (!aiEnabledRef.current || !editor.isEditable) return { status: "disabled" };
+        if (Date.now() >= expiresAt) return { status: "error" };
+        if (!valid()) return { status: "stale" };
+        if (!blocks.length) return { status: "empty" };
+
+        if (placement === "replace" && target) {
+          const { doc, tr } = tiptap.state;
+          const { from, to } = target;
+          const first = doc.resolve(from);
+          const last = doc.resolve(to);
+          if (first.parent.type.spec.code && last.parent.type.spec.code) {
+            tr.insertText(content, from, to);
+          } else {
+            const inline = first.sameParent(last) && blocks.length === 1 &&
+              blocks[0].type === "paragraph" && !blocks[0].children.length;
+            const nodes = inline ? inlineContentToNodes(blocks[0].content, editor.pmSchema)
+              : blocks.map((block) => blockToNode(block, editor.pmSchema));
+            // 结构化回答使用完整块，避免剪贴板的开放切片把待办首项并入所选段落。
+            tr.replaceWith(from, to, nodes);
+          }
+          if (!tr.docChanged) return { status: "empty" };
+          tiptap.view.dispatch(tr);
+        } else if (placement === "below" && target?.blockId) {
+          editor.insertBlocks(blocks, target.blockId, "after");
+        } else if (!target && (placement === "start" || placement === "end")) {
+          const reference = placement === "start" ? editor.document[0] : editor.document.at(-1);
+          if (!reference) return { status: "empty" };
+          editor.insertBlocks(blocks, reference, placement === "start" ? "before" : "after");
+        } else {
+          return { status: "stale" };
+        }
+        return { status: "ok" };
       },
       async flushForClose() {
         // 上传中的图片会在 Swift 回传文件名后写进文档。
@@ -1395,7 +1519,8 @@ function App() {
   return (
     <div className="fn-app">
       {formatBarVisible && <DockToolbar editor={editor} dark={dark} textStyles={textStyles}
-                                         onTextStyleChange={changeTextStyle} />}
+                                         onTextStyleChange={changeTextStyle}
+                                         aiEnabled={aiEnabled} onAskAI={askSelectionAI} />}
       <BlockNoteView
         editor={editor}
         theme={dark ? "dark" : "light"}
@@ -1405,6 +1530,7 @@ function App() {
       {!formatBarVisible && (
         <FnFormatToolbar editor={editor} dark={dark} textStyles={textStyles}
                          onTextStyleChange={changeTextStyle}
+                         aiEnabled={aiEnabled} onAskAI={askSelectionAI}
                          onPin={() => post({ type: "setFormatBar", open: true })} />
       )}
     </div>

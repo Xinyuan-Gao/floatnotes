@@ -24,6 +24,21 @@ final class WebEditorView: NSView {
         case promote
     }
 
+    struct AISelection {
+        let token: String
+        let preset: String
+        let text: String
+        let anchor: NSRect?
+    }
+
+    enum AIPlacement: String {
+        case replace, below, start, end
+    }
+
+    enum AIEditResult: String {
+        case ok, stale, empty, disabled, error
+    }
+
     private(set) var webView: WKWebView!
     private var schemeHandler: EditorSchemeHandler?
     private var editorDir: URL?
@@ -33,6 +48,7 @@ final class WebEditorView: NSView {
     var onLog: ((String) -> Void)?
     var onTextStyleChange: ((TextStyleChange) -> Void)?
     var onFormatBarRequest: ((Bool) -> Void)?
+    var onAISelectionRequest: ((AISelection) -> Void)?
 
     private var isReady = false
     private var formatBarVisible = false
@@ -40,6 +56,8 @@ final class WebEditorView: NSView {
     private var pendingLoad: String?
     private var closeSnapshot: (id: String, completions: [(Bool, String?) -> Void])?
     private var acceptsChanges = true
+    private var aiEnabled = false
+    private var aiEditorReplies: [String: ([String: Any]?) -> Void] = [:]
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -183,6 +201,10 @@ final class WebEditorView: NSView {
         onChange = nil
         onTextStyleChange = nil
         onFormatBarRequest = nil
+        onAISelectionRequest = nil
+        let replies = aiEditorReplies.values
+        aiEditorReplies.removeAll()
+        for reply in replies { reply(nil) }
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "floatnotes")
         webView.stopLoading()
     }
@@ -191,6 +213,67 @@ final class WebEditorView: NSView {
         formatBarVisible = visible
         guard isReady else { return }
         evaluate("void window.FloatNotes.setFormatBarVisible(\(visible));")
+    }
+
+    func setAIEnabled(_ enabled: Bool) {
+        guard aiEnabled != enabled else { return }
+        aiEnabled = enabled
+        if isReady { syncAIEnabled() }
+    }
+
+    private func syncAIEnabled() {
+        evaluate("void window.FloatNotes.setAIEnabled(\(aiEnabled));")
+    }
+
+    /// 通过已就绪的编辑器序列化当前文档，包含尚未防抖落盘的内容。
+    func readForAI(completion: @escaping (String?) -> Void) {
+        callAIEditor("window.FloatNotes.readForAI()") { result in
+            completion(result?["markdown"] as? String)
+        }
+    }
+
+    func applyAIResult(_ markdown: String, placement: AIPlacement, selection: String?,
+                       completion: @escaping (AIEditResult) -> Void) {
+        let token = selection.map(Self.jsString) ?? "null"
+        let expiresAt = Int(Date().addingTimeInterval(Self.aiReplyTimeout).timeIntervalSince1970 * 1_000)
+        let expression = "window.FloatNotes.applyAIResult(\(Self.jsString(markdown)), "
+            + "\(Self.jsString(placement.rawValue)), \(token), \(expiresAt))"
+        callAIEditor(expression) { result in
+            let status = (result?["status"] as? String).flatMap(AIEditResult.init(rawValue:))
+            completion(status ?? .error)
+        }
+    }
+
+    private static let aiReplyTimeout: TimeInterval = 5
+
+    /// WebKit evaluateJavaScript 无法直接回传异步结果，沿用编辑器原生消息通道。
+    private func callAIEditor(_ expression: String, completion: @escaping ([String: Any]?) -> Void) {
+        guard aiEnabled, isReady, acceptsChanges, closeSnapshot == nil else { completion(nil); return }
+        let id = UUID().uuidString
+        aiEditorReplies[id] = completion
+        evaluate("""
+        void (async () => {
+          let result;
+          try { result = await (\(expression)); }
+          catch { result = { status: "error" }; }
+          window.webkit.messageHandlers.floatnotes.postMessage({
+            type: "aiEditorReply", id: \(Self.jsString(id)), result
+          });
+        })();
+        """)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.aiReplyTimeout) { [weak self] in
+            self?.aiEditorReplies.removeValue(forKey: id)?(nil)
+        }
+    }
+
+    private func aiAnchor(_ body: [String: Any]) -> NSRect? {
+        guard let values = body["rect"] as? [String: Double], let window,
+              let x = values["x"], let y = values["y"], let width = values["width"],
+              let height = values["height"], [x, y, width, height].allSatisfy(\.isFinite),
+              width > 0, height > 0 else { return nil }
+        let rect = NSRect(x: x, y: webView.isFlipped ? y : webView.bounds.height - y - height,
+                          width: width, height: height)
+        return window.convertToScreen(webView.convert(rect, to: nil))
     }
 
     @discardableResult
@@ -333,6 +416,7 @@ extension WebEditorView: WKScriptMessageHandler {
             isReady = true
             onLog?("[editor] ✓ 编辑器就绪")
             setFormatBarVisible(formatBarVisible)
+            if aiEnabled { syncAIEnabled() }
             onReady?()
             if let pending = pendingLoad {
                 pendingLoad = nil
@@ -364,6 +448,17 @@ extension WebEditorView: WKScriptMessageHandler {
 
         case "formatMenuState":
             formatMenuOpen = body["open"] as? Bool == true
+
+        case "askSelectionAI":
+            guard aiEnabled, acceptsChanges, closeSnapshot == nil,
+                  let token = body["token"] as? String, let preset = body["preset"] as? String,
+                  let text = body["text"] as? String, !text.isEmpty else { return }
+            onAISelectionRequest?(AISelection(token: token, preset: preset, text: text, anchor: aiAnchor(body)))
+
+        case "aiEditorReply":
+            if let id = body["id"] as? String {
+                aiEditorReplies.removeValue(forKey: id)?(body["result"] as? [String: Any])
+            }
 
         case "closeSnapshot":
             if let id = body["id"] as? String {

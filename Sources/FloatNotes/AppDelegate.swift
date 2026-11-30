@@ -17,6 +17,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case statusMenu = "状态栏菜单"
     }
 
+    private enum CapturePurpose {
+        case save, ask
+
+        var shortcut: String { self == .ask ? "⌥⌘I" : "⌥⌘E" }
+    }
+
     private struct MenuCaptureContext {
         let source: SelectionCapture.Source?
         let trigger: CaptureTrigger
@@ -302,6 +308,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.applyBallSettings()
             self?.applyActivationPolicy()
             CaptureToast.shared.applySharingSetting()
+            AIPopupPanel.applySettings()
         }
 
         NotificationCenter.default.addObserver(
@@ -628,6 +635,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         menu.addItem(capture)
 
+        if Settings.shared.aiEnabled {
+            let ask = NSMenuItem(title: "✨  划词问 AI", action: #selector(askSelectionFromMenu(_:)), keyEquivalent: "i")
+            ask.keyEquivalentModifierMask = [.option, .command]
+            ask.target = self
+            ask.representedObject = capture.representedObject
+            menu.addItem(ask)
+        }
+
         let search = NSMenuItem(title: "🔍  搜索笔记…", action: #selector(searchNotes), keyEquivalent: "k")
         search.keyEquivalentModifierMask = [.option, .command]
         search.target = self
@@ -865,10 +880,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === statusItem?.menu,
-              let source = SelectionCapture.frontmostSource(),
-              let item = menu.items.first(where: { $0.action == #selector(captureSelectionFromMenu(_:)) })
-        else { return }
-        item.representedObject = MenuCaptureContext(source: source, trigger: .statusMenu)
+              let source = SelectionCapture.frontmostSource() else { return }
+        let context = MenuCaptureContext(source: source, trigger: .statusMenu)
+        for item in menu.items where item.action == #selector(captureSelectionFromMenu(_:))
+            || item.action == #selector(askSelectionFromMenu(_:)) {
+            item.representedObject = context
+        }
     }
 
     private func showLauncherMenu(anchor: NSView) {
@@ -899,8 +916,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             GlobalHotKey(keyCode: Key.g, modifiers: Key.cmdOption) { [weak self] in self?.openTriage() },
             GlobalHotKey(keyCode: Key.b, modifiers: Key.cmdOption) { [weak self] in self?.toggleFloatingBall() },
             GlobalHotKey(keyCode: Key.a, modifiers: Key.cmdOption) { [weak self] in self?.startPinCapture() },
+            GlobalHotKey(keyCode: Key.i, modifiers: Key.cmdOption) { [weak self] in self?.askSelection() },
         ].compactMap { $0 }
-        Self.log("[hotkey] 已注册 \(hotKeys.count)/10 个全局热键")
+        Self.log("[hotkey] 已注册 \(hotKeys.count)/11 个全局热键")
     }
 
     // MARK: - 动作
@@ -1024,7 +1042,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         SearchWindowController.shared.close()
-        TriageWindowController.shared.close()
+        MainActor.assumeIsolated { TriageWindowController.shared.close() }
         var replacement: NoteWatcher?
         manager.changeNotesDirectory(prepare: {
             let currentTarget = try NoteStore.prepareDirectory(requested)
@@ -1052,7 +1070,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         startSelectionCapture(from: context?.source, trigger: context?.trigger ?? .statusMenu)
     }
 
-    private func startSelectionCapture(from source: SelectionCapture.Source?, trigger: CaptureTrigger) {
+    private func askSelection() {
+        startSelectionCapture(from: SelectionCapture.frontmostSource(), trigger: .hotKey, purpose: .ask)
+    }
+
+    @objc private func askSelectionFromMenu(_ sender: NSMenuItem) {
+        let context = sender.representedObject as? MenuCaptureContext
+        startSelectionCapture(from: context?.source, trigger: context?.trigger ?? .statusMenu, purpose: .ask)
+    }
+
+    private func startSelectionCapture(from source: SelectionCapture.Source?, trigger: CaptureTrigger,
+                                       purpose: CapturePurpose = .save) {
+        if purpose == .ask, !Settings.shared.aiEnabled {
+            CaptureToast.shared.show("点击此处，在设置中开启 AI 功能", accent: .systemOrange) {
+                SettingsWindowController.shared.show()
+            }
+            return
+        }
         guard !captureInProgress, !NoteWindowManager.shared.isChangingNotesDirectory else { return }
         let directory = NoteStore.shared.root
         captureInProgress = true
@@ -1070,14 +1104,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     CaptureToast.shared.show("笔记目录已更改，请重新划词", accent: .systemOrange)
                     return
                 }
-                self.saveCapturedSelection(selection, from: source)
+                if purpose == .ask {
+                    self.showSelectionAI(selection, from: source, directory: directory)
+                } else {
+                    self.saveCapturedSelection(selection, from: source)
+                }
             case .failure(let reason):
-                self.showSelectionCaptureFailure(reason, trigger: trigger)
+                self.showSelectionCaptureFailure(reason, trigger: trigger, purpose: purpose)
             }
         }
     }
 
-    private func showSelectionCaptureFailure(_ reason: SelectionCapture.Failure, trigger: CaptureTrigger) {
+    private func showSelectionCaptureFailure(_ reason: SelectionCapture.Failure, trigger: CaptureTrigger,
+                                             purpose: CapturePurpose) {
         let message: String
         switch reason {
         case .permissionDenied:
@@ -1086,13 +1125,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         case .sourceUnavailable:
             message = trigger == .hotKey
-                ? "请在其他应用选中文字后按 ⌥⌘E"
-                : "未能读取原应用选区，请回到原文选中后按 ⌥⌘E"
+                ? "请在其他应用选中文字后按 \(purpose.shortcut)"
+                : "未能读取原应用选区，请回到原文选中后按 \(purpose.shortcut)"
         case .noSelectedText:
-            message = "未检测到选中文字，请先选中后按 ⌥⌘E"
+            message = "未检测到选中文字，请先选中后按 \(purpose.shortcut)"
         }
         Self.log("[capture] 触发=\(trigger.rawValue) 失败=\(message)")
         CaptureToast.shared.show(message, accent: .systemOrange)
+    }
+
+    private func showSelectionAI(_ selection: CapturedSelection, from source: SelectionCapture.Source?, directory: URL) {
+        let title = [selection.sourceTitle, selection.sourceApp].compactMap { $0 }.first ?? "原应用"
+        let preview = "\(title) · \(String(selection.text.prefix(180)))"
+        AIPopupPanel.show(title: "划词问 AI", context: selection.text, preview: preview, prompts: [
+            .init(title: "解释", text: "解释这段文字，说明关键概念。"),
+            .init(title: "翻译", text: "将这段文字做准确的中英互译。"),
+            .init(title: "提炼要点", text: "提炼这段文字的主要观点。")
+        ], actions: [
+            .init(title: "原文 + AI 解读存入今日笔记") { answer in
+                guard NoteStore.shared.root == directory, !NoteWindowManager.shared.isChangingNotesDirectory else {
+                    CaptureToast.shared.show("笔记目录已更改，请重新划词", accent: .systemOrange)
+                    return
+                }
+                let quoted = answer.split(separator: "\n", omittingEmptySubsequences: false)
+                    .map { $0.isEmpty ? ">" : "> \($0)" }.joined(separator: "\n")
+                let entry = DailyNote.entry(for: selection) + "\n**AI 解读**\n\n" + quoted + "\n"
+                DailyNote.append(entry: entry) { id in
+                    let saved = !id.isEmpty
+                    CaptureToast.shared.show(saved ? "原文与 AI 解读已存入今日笔记" : "存入失败，请检查笔记目录",
+                                             accent: saved ? .systemGreen : .systemRed)
+                    if saved { Self.log("[ai] 原文和解读已存入今日笔记，含来源链接=\(selection.sourceURL != nil)") }
+                }
+            }
+        ])
+        Self.log("[ai] 划词卡已打开，原应用仍在前台=\(source?.isFrontmost == true)")
     }
 
     private func saveCapturedSelection(_ sel: CapturedSelection, from source: SelectionCapture.Source?) {
@@ -1238,7 +1304,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func openTriage() {
         guard !NoteWindowManager.shared.isChangingNotesDirectory else { return }
-        TriageWindowController.shared.toggle()
+        MainActor.assumeIsolated { TriageWindowController.shared.toggle() }
     }
 
     @objc private func openTodayNote() {

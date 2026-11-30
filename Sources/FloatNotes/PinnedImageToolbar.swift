@@ -156,12 +156,14 @@ final class PinnedImageToolbar: NSView {
     var onOptions: ((PinnedAnnotation.Options) -> Void)?
     var onUndo: (() -> Void)?
     var onOCR: (() -> Void)?
+    var onAI: (() -> Void)?
     var onInsert: (() -> Void)?
     var onCopy: (() -> Void)?
     var onOverflow: ((NSButton) -> Void)?
 
     private let strip = PinnedImageCapsule(label: "钉图标注工具栏", identifier: "PinnedImageTools")
     private let properties = PinnedImageCapsule(label: "钉图标注属性栏", identifier: "PinnedImageOptions")
+    private var aiEnabled = false
     private var tool: Tool?
     private var options: Options?
 
@@ -182,6 +184,8 @@ final class PinnedImageToolbar: NSView {
                                    in: strip, action: #selector(runUndo))
     private lazy var ocr = button("text.viewfinder", "OCR 识字（⌘T）", "PinnedImageOCR",
                                   in: strip, action: #selector(runOCR))
+    private lazy var ai = button("sparkles", "问 AI", "PinnedImageAI",
+                                 in: strip, action: #selector(runAI))
     private lazy var insert = button("plus.rectangle.on.rectangle", "存进笔记", "PinnedImageInsert",
                                      in: strip, action: #selector(runInsert))
     private lazy var copy = button("doc.on.doc", "复制图片（⌘C）", "PinnedImageCopy",
@@ -214,7 +218,7 @@ final class PinnedImageToolbar: NSView {
     }
     private lazy var stripDividers = (0..<2).map { _ in divider(in: strip) }
     private lazy var propertyDividers = (0..<2).map { _ in divider(in: properties) }
-    private var stripButtons: [PinnedImageToolbarButton] { toolButtons + [undo, ocr, insert, copy, overflow, optionsOverflow] }
+    private var stripButtons: [PinnedImageToolbarButton] { toolButtons + [undo, ocr, ai, insert, copy, overflow, optionsOverflow] }
     private var propertyButtons: [PinnedImageToolbarButton] { [style] + weights + inks }
     private var weightTitles: [String] {
         switch tool {
@@ -276,7 +280,9 @@ final class PinnedImageToolbar: NSView {
         return divider
     }
 
-    func update(tool: PinnedAnnotation.Tool?, options: PinnedAnnotation.Options?, canUndo: Bool, isWorking: Bool) {
+    func update(tool: PinnedAnnotation.Tool?, options: PinnedAnnotation.Options?, canUndo: Bool, isWorking: Bool,
+                aiEnabled: Bool = false) {
+        self.aiEnabled = aiEnabled
         self.tool = tool
         self.options = options
         for (kind, button) in zip(Tool.allCases, toolButtons) { button.updateSelection(kind == tool) }
@@ -318,37 +324,43 @@ final class PinnedImageToolbar: NSView {
             return
         }
         strip.isHidden = false
-        let iconWidth: CGFloat = 23
+        let iconWidth: CGFloat = aiEnabled && available < 260 ? 22 : 23
         let dividerWidth: CGFloat = 6
-        let mainIconWidth = 10 + CGFloat(toolButtons.count + 4) * iconWidth + 2 * dividerWidth
+        let mainIconWidth = 10 + CGFloat(toolButtons.count + (aiEnabled ? 5 : 4)) * iconWidth + 2 * dividerWidth
         let ocrShortWidth: CGFloat = 42
         let ocrFullWidth: CGFloat = 82
         let insertTitleWidth: CGFloat = 72
         let copyTitleWidth: CGFloat = 49
+        let aiTitleWidth: CGFloat = 65
         let hasOptions = tool != nil && options != nil
-        let showOCR = available >= mainIconWidth + (ocrShortWidth - iconWidth)
-        let showInsert = available >= mainIconWidth + (ocrShortWidth - iconWidth) + (insertTitleWidth - iconWidth)
-        let showOCRTitle = available >= mainIconWidth + (ocrFullWidth - iconWidth) + (insertTitleWidth - iconWidth)
-        let showCopy = available >= mainIconWidth + (ocrFullWidth - iconWidth) + (insertTitleWidth - iconWidth)
+        let showAI = aiEnabled && available >= mainIconWidth + (ocrShortWidth - iconWidth) + (aiTitleWidth - iconWidth)
+        let availableWithoutAITitle = available - (showAI ? aiTitleWidth - iconWidth : 0)
+        let showOCR = availableWithoutAITitle >= mainIconWidth + (ocrShortWidth - iconWidth)
+        let showInsert = availableWithoutAITitle >= mainIconWidth + (ocrShortWidth - iconWidth) + (insertTitleWidth - iconWidth)
+        let showOCRTitle = availableWithoutAITitle >= mainIconWidth + (ocrFullWidth - iconWidth) + (insertTitleWidth - iconWidth)
+        let showCopy = availableWithoutAITitle >= mainIconWidth + (ocrFullWidth - iconWidth) + (insertTitleWidth - iconWidth)
             + (copyTitleWidth - iconWidth)
         caption(ocr, showOCRTitle ? "OCR 识字" : (showOCR ? "OCR" : ""))
+        caption(ai, showAI ? "问 AI" : "")
         caption(insert, showInsert ? "存进笔记" : "")
         caption(copy, showCopy ? "复制" : "")
 
         let first = toolButtons.map { ($0, iconWidth) as Slot }
         let undoGroup: [Slot] = [(stripDividers[0], dividerWidth), (undo, iconWidth)]
-        let actions: [Slot] = [
-            (ocr, showOCRTitle ? ocrFullWidth : (showOCR ? ocrShortWidth : iconWidth)),
-            (insert, showInsert ? insertTitleWidth : iconWidth),
-            (copy, showCopy ? copyTitleWidth : iconWidth),
-        ]
+        var actions: [Slot] = [(ocr, showOCRTitle ? ocrFullWidth : (showOCR ? ocrShortWidth : iconWidth))]
+        if aiEnabled { actions.append((ai, showAI ? aiTitleWidth : iconWidth)) }
+        actions += [(insert, showInsert ? insertTitleWidth : iconWidth), (copy, showCopy ? copyTitleWidth : iconWidth)]
         let single = [first + undoGroup + [(stripDividers[1], dividerWidth)] + actions]
-        let stacked: [[Slot]] = [first + undoGroup, [(ocr, 42), (insert, 64), (copy, 44)]]
+        var compactActions: [Slot] = [(ocr, 42)]
+        if aiEnabled { compactActions.append((ai, iconWidth)) }
+        compactActions += [(insert, 64), (copy, 44)]
+        let stacked = [first + undoGroup, compactActions]
         let mainRows: [[Slot]]
         if width(of: single) <= available {
             mainRows = single
         } else if width(of: stacked) <= available && height(of: stacked) + 28 <= bounds.height {
             caption(ocr, "OCR")
+            caption(ai, "")
             caption(insert, "存进笔记")
             caption(copy, "复制")
             mainRows = stacked
@@ -507,6 +519,7 @@ final class PinnedImageToolbar: NSView {
 
     @objc private func runUndo() { onUndo?() }
     @objc private func runOCR() { onOCR?() }
+    @objc private func runAI() { onAI?() }
     @objc private func runInsert() { onInsert?() }
     @objc private func runCopy() { onCopy?() }
     @objc private func showOverflow(_ sender: NSButton) { onOverflow?(sender) }
