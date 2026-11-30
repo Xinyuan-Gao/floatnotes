@@ -3118,6 +3118,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         let originalFrame = panel.frame
+        let originalMouseLocationProvider = view.mouseLocationProvider
         let v = screen.visibleFrame
         let size = FloatingBallPanel.ballSize
 
@@ -3130,7 +3131,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             problems.append("视图仍允许拖背景移动，会和手写拖动冲突")
         }
 
-        // B. 自由拖动：放到屏幕正中，模拟拖 (+80, +60)
+        func hoverEvent(_ type: NSEvent.EventType) -> NSEvent {
+            NSEvent.enterExitEvent(with: type, location: .zero, modifierFlags: [],
+                                   timestamp: ProcessInfo.processInfo.systemUptime,
+                                   windowNumber: panel.windowNumber, context: nil,
+                                   eventNumber: 0, trackingNumber: 0, userData: nil) ?? NSEvent()
+        }
+        view.updateTrackingAreas()
+        let tracksHover = view.trackingAreas.contains { $0.owner === view
+            && $0.options.contains([.mouseEnteredAndExited, .activeAlways, .inVisibleRect]) }
+        view.mouseExited(with: hoverEvent(.mouseExited))
+        let idleWidth = view.artworkRect.width
+        view.mouseEntered(with: hoverEvent(.mouseEntered))
+        let hoverWidth = view.artworkRect.width
+        view.mouseExited(with: hoverEvent(.mouseExited))
+        Self.log(String(format: "[selftest] 悬浮球悬停监听 = %@，直径 %.1f → %.1f pt",
+                        String(tracksHover), idleWidth, hoverWidth))
+        if !tracksHover || hoverWidth <= idleWidth || view.artworkRect.width != idleWidth {
+            problems.append("悬浮球悬停状态没有正确切换")
+        }
+
+        // B. 自由拖动：放到屏幕正中，检查逐步移动和最终位移。
         panel.setFrame(NSRect(x: v.midX - size / 2, y: v.midY - size / 2,
                               width: size, height: size), display: false)
         let before = panel.frame.origin
@@ -3138,14 +3159,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var fake = NSPoint(x: 1000, y: 1000)
         view.mouseLocationProvider = { fake }
         view.mouseDown(with: syntheticMouse(.leftMouseDown) ?? NSEvent())
+        var followsPointer = true
+        for step in 1...3 {
+            let x = CGFloat(step) * 20, y = CGFloat(step) * 15
+            fake = NSPoint(x: 1000 + x, y: 1000 + y)
+            view.mouseDragged(with: syntheticMouse(.leftMouseDragged) ?? NSEvent())
+            followsPointer = followsPointer
+                && abs(panel.frame.minX - before.x - x) < 1 && abs(panel.frame.minY - before.y - y) < 1
+        }
         fake = NSPoint(x: 1080, y: 1060)
         view.mouseDragged(with: syntheticMouse(.leftMouseDragged) ?? NSEvent())
 
         let after = panel.frame.origin
         let dx = after.x - before.x, dy = after.y - before.y
         Self.log(String(format: "[selftest] 拖动位移 = (%.0f, %.0f)，期望 (80, 60)", dx, dy))
-        if abs(dx - 80) > 2 || abs(dy - 60) > 2 {
-            problems.append(String(format: "拖动位移不对（%.0f, %.0f）", dx, dy))
+        let dragWidth = view.artworkRect.width
+        Self.log(String(format: "[selftest] 拖动逐步跟随 = %@，直径 %.1f pt", String(followsPointer), dragWidth))
+        if !followsPointer || abs(dx - 80) > 2 || abs(dy - 60) > 2 || dragWidth <= hoverWidth {
+            problems.append(String(format: "拖动轨迹或放大状态不对（%.0f, %.0f）", dx, dy))
         }
 
         // C. 在屏幕中间松手 → 不该被拽回边缘
@@ -3194,6 +3225,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // 还原位置
             panel.setFrame(originalFrame, display: false)
             UserDefaults.standard.set(NSStringFromRect(originalFrame), forKey: "ballFrame")
+            view.mouseLocationProvider = originalMouseLocationProvider
+            self.checkBallClicks(view)
+        }
+    }
+
+    /// 双击只应触发新建，单击菜单必须等系统的双击判定结束。
+    private func checkBallClicks(_ view: FloatingBallView) {
+        let onClick = view.onClick
+        let onDoubleClick = view.onDoubleClick
+        let wasVisible = view.window?.isVisible == true
+        if !wasVisible { view.window?.orderFrontRegardless() }
+        var singles = 0
+        var doubles = 0
+        view.onClick = { singles += 1 }
+        view.onDoubleClick = { doubles += 1 }
+
+        func click(_ count: Int) {
+            view.mouseDown(with: syntheticMouse(.leftMouseDown, clickCount: count) ?? NSEvent())
+            view.mouseUp(with: syntheticMouse(.leftMouseUp, clickCount: count) ?? NSEvent())
+        }
+        click(1)
+        click(2)
+        let doubleWithoutMenu = doubles == 1 && singles == 0
+        click(1)
+        DispatchQueue.main.asyncAfter(deadline: .now() + NSEvent.doubleClickInterval + 0.1) {
+            let correct = doubleWithoutMenu && doubles == 1 && singles == 1
+            Self.log("[selftest] 悬浮球单击与双击分别触发一次 = \(correct)")
+            if !correct { self.problems.append("悬浮球单双击互相干扰") }
+            view.onClick = onClick
+            view.onDoubleClick = onDoubleClick
+            if !wasVisible { view.window?.orderOut(nil) }
             self.stage17()
         }
     }
@@ -3432,22 +3494,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: 截图固定检查
 
-    /// 统计图片里「蓝紫渐变」像素的占比 —— 用来确认截到的确实是悬浮球
-    private func bluePurpleRatio(_ image: CGImage) -> Double {
-        let w = image.width, h = image.height
-        guard w > 0, h > 0 else { return 0 }
-        var buf = [UInt8](repeating: 0, count: w * h * 4)
-        guard let ctx = CGContext(data: &buf, width: w, height: h, bitsPerComponent: 8,
-                                  bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return 0 }
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-        var hit = 0, total = 0
-        for i in stride(from: 0, to: buf.count, by: 4) {
-            total += 1
-            let r = Double(buf[i]), g = Double(buf[i + 1]), b = Double(buf[i + 2])
-            if b > 180 && b > g + 40 && r < b { hit += 1 }
+    /// 用真实悬浮球视图的绘制结果核对截取位置，兼容换图和缺图回退。
+    private func ballMatchPercent(_ image: CGImage, reference: CGImage) -> Double {
+        let side = 32
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return 0 }
+        func pixels(_ image: CGImage) -> [UInt8]? {
+            var output = [UInt8](repeating: 0, count: side * side * 4)
+            let drawn = output.withUnsafeMutableBytes { bytes -> Bool in
+                guard let ctx = CGContext(data: bytes.baseAddress, width: side, height: side,
+                                          bitsPerComponent: 8, bytesPerRow: side * 4,
+                                          space: colorSpace,
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+                ctx.interpolationQuality = .high
+                ctx.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+                return true
+            }
+            return drawn ? output : nil
         }
-        return total > 0 ? Double(hit) / Double(total) * 100 : 0
+
+        guard let expected = pixels(reference), let actual = pixels(image) else { return 0 }
+        let radius = Double(side) * 0.37
+        let center = (Double(side) - 1) / 2
+        var matched = 0, total = 0
+        for y in 0..<side {
+            for x in 0..<side where hypot(Double(x) - center, Double(y) - center) < radius {
+                let offset = (y * side + x) * 4
+                // 半透明轮廓处的桌面底色不参与比较。
+                guard expected[offset + 3] > 245 else { continue }
+                total += 1
+                if (0..<3).allSatisfy({ abs(Int(expected[offset + $0]) - Int(actual[offset + $0])) <= 30 }) {
+                    matched += 1
+                }
+            }
+        }
+        return total >= 100 ? Double(matched) / Double(total) * 100 : 0
     }
 
     private func stage19() {
@@ -3581,8 +3661,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
 
-        guard let ball = ballPanel else {
-            problems.append("悬浮球面板不存在，无法验证截取坐标系")
+        guard let ball = ballPanel, let view = ballView,
+              let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
+            problems.append("悬浮球面板或绘制参照不可用，无法验证截取坐标系")
+            finish(ok: false, reason: problems.joined(separator: "; ")); return
+        }
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        guard let reference = bitmap.cgImage else {
+            problems.append("无法读取悬浮球绘制参照")
             finish(ok: false, reason: problems.joined(separator: "; ")); return
         }
 
@@ -3606,10 +3692,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.problems.append("截取尺寸不符（\(image.width)×\(image.height)）")
             }
 
-            let ratio = self.bluePurpleRatio(image)
-            Self.log(String(format: "[selftest] 蓝紫像素占比 = %.1f%%（悬浮球应该很高）", ratio))
-            if ratio < 15 {
-                self.problems.append(String(format: "截到的不是悬浮球（蓝紫仅 %.1f%%），坐标系可能不对", ratio))
+            let ratio = self.ballMatchPercent(image, reference: reference)
+            Self.log(String(format: "[selftest] 悬浮球截图与绘制参照匹配率 = %.1f%%", ratio))
+            if ratio < 65 {
+                self.problems.append(String(format: "悬浮球截图匹配率仅 %.1f%%，坐标系可能不对", ratio))
             }
 
             self.stage19b(image: image, cocoaRect: cocoa)

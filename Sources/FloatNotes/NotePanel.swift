@@ -447,6 +447,9 @@ final class FloatingBallView: NSView {
     var onClick: (() -> Void)?
     var onDoubleClick: (() -> Void)?
 
+    private static let artwork = Bundle.main.url(forResource: "FloatingBall", withExtension: "png")
+        .flatMap { NSImage(contentsOf: $0) }
+
     /// 可注入，便于自检时模拟鼠标轨迹
     var mouseLocationProvider: () -> NSPoint = { NSEvent.mouseLocation }
 
@@ -454,6 +457,14 @@ final class FloatingBallView: NSView {
     private var dragStartOrigin: NSPoint = .zero
     private var didDrag = false
     private(set) var isDragging = false
+    private var tracking: NSTrackingArea?
+    private var isHovered = false
+    private var singleClickTimer: Timer?
+
+    var artworkRect: NSRect {
+        let inset: CGFloat = isDragging ? 2.0 : (isHovered ? 3.2 : 4.5)
+        return bounds.insetBy(dx: inset, dy: inset)
+    }
 
     /// 靠近屏幕左右边缘多少距离内才磁吸
     static let snapThreshold: CGFloat = 56
@@ -463,10 +474,31 @@ final class FloatingBallView: NSView {
     // MARK: 绘制
 
     override func draw(_ dirtyRect: NSRect) {
-        // 拖动时略微放大，给出「抓住了」的反馈
-        let inset: CGFloat = isDragging ? 2.5 : 5
-        let path = NSBezierPath(ovalIn: bounds.insetBy(dx: inset, dy: inset))
+        let imageRect = artworkRect
+        let circle = NSBezierPath(ovalIn: imageRect)
+        if let artwork = Self.artwork {
+            // 窗口阴影由透明的 FloatingBallPanel 根据圆图轮廓生成。
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current?.imageInterpolation = .high
+            circle.addClip()
+            artwork.draw(in: imageRect, from: .zero, operation: .sourceOver, fraction: 1,
+                         respectFlipped: true, hints: nil)
+            NSGraphicsContext.restoreGraphicsState()
+        } else {
+            drawFallback(in: circle)
+        }
 
+        if isHovered, !isDragging {
+            NSColor.white.withAlphaComponent(0.06).setFill()
+            circle.fill()
+            NSColor.white.withAlphaComponent(0.24).setStroke()
+            let rim = NSBezierPath(ovalIn: imageRect.insetBy(dx: 0.5, dy: 0.5))
+            rim.lineWidth = 0.7
+            rim.stroke()
+        }
+    }
+
+    private func drawFallback(in path: NSBezierPath) {
         let baseAlpha: CGFloat = isDragging ? 1.0 : 0.96
         let gradient = NSGradient(colors: [
             NSColor(calibratedRed: 0.36, green: 0.44, blue: 0.98, alpha: baseAlpha),
@@ -485,12 +517,34 @@ final class FloatingBallView: NSView {
         plus.stroke()
     }
 
-    // MARK: 拖动
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero,
+                                  options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect,
+                                            .enabledDuringMouseDrag],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        needsDisplay = true
+    }
+
+    // MARK: 拖动与点击
 
     /// 明确告诉 AppKit：这个视图不该触发「拖背景移动窗口」
     override var mouseDownCanMoveWindow: Bool { false }
 
     override func mouseDown(with event: NSEvent) {
+        if event.clickCount >= 2 { cancelSingleClick() }
         dragStartMouse = mouseLocationProvider()
         dragStartOrigin = window?.frame.origin ?? .zero
         didDrag = false
@@ -504,6 +558,7 @@ final class FloatingBallView: NSView {
         let dy = now.y - dragStartMouse.y
 
         if !didDrag, abs(dx) > 2 || abs(dy) > 2 {
+            cancelSingleClick()
             didDrag = true
             isDragging = true
             needsDisplay = true
@@ -526,15 +581,28 @@ final class FloatingBallView: NSView {
             return
         }
 
+        cancelSingleClick()
         if event.clickCount >= 2 {
             onDoubleClick?()
         } else {
-            onClick?()
+            // NSMenu 会接管后续鼠标事件，等系统双击阈值过去才打开菜单。
+            singleClickTimer = Timer.scheduledTimer(withTimeInterval: NSEvent.doubleClickInterval,
+                                                    repeats: false) { [weak self] _ in
+                guard let self else { return }
+                self.singleClickTimer = nil
+                if self.window?.isVisible == true { self.onClick?() }
+            }
         }
     }
 
     override func rightMouseUp(with event: NSEvent) {
+        cancelSingleClick()
         onClick?()
+    }
+
+    private func cancelSingleClick() {
+        singleClickTimer?.invalidate()
+        singleClickTimer = nil
     }
 
     override func resetCursorRects() {

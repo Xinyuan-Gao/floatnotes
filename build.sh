@@ -17,15 +17,17 @@ swift build -c "$CONFIG"
 BIN="$(swift build -c "$CONFIG" --show-bin-path)/FloatNotes"
 
 echo "▸ [3/4] 组装 .app bundle"
-if [ ! -f "$ROOT/Resources/AppIcon.icns" ]; then
-  echo "   图标缺失，自动生成…"
+if [ ! -f "$ROOT/Resources/AppIcon.icns" ] || [ "$ROOT/Resources/AppIcon-source.png" -nt "$ROOT/Resources/AppIcon.icns" ]; then
+  echo "   根据图标原图生成 .icns…"
   "$ROOT/tools/make-icon.sh" >/dev/null
 fi
+test -f "$ROOT/Resources/FloatingBall.png"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/editor"
 cp "$BIN" "$APP/Contents/MacOS/FloatNotes"
 cp "$ROOT/Info.plist" "$APP/Contents/Info.plist"
 cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+cp "$ROOT/Resources/FloatingBall.png" "$APP/Contents/Resources/FloatingBall.png"
 cp "$ROOT/editor-src/dist/index.html" "$APP/Contents/Resources/editor/index.html"
 
 # 笔记背景图 + 设置面板用的缩略图

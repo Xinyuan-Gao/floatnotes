@@ -1,21 +1,17 @@
 #!/bin/bash
-# 生成 App 图标：渲染 PNG → iconutil 打包成 .icns → 放到 Resources/
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BUILD="$ROOT/.iconbuild"
+SOURCE="$ROOT/Resources/AppIcon-source.png"
 OUT="$ROOT/Resources/AppIcon.icns"
+BUILD="$(mktemp -d "${TMPDIR:-/tmp}/floatnotes-icon.XXXXXX")"
+trap 'rm -rf "$BUILD"' EXIT
 
-echo "▸ 渲染图标各尺寸"
-rm -rf "$BUILD"
-mkdir -p "$BUILD" "$ROOT/Resources"
-swiftc -O "$ROOT/tools/IconGenerator.swift" -o "$BUILD/genicon"
-"$BUILD/genicon" "$BUILD"
+echo "▸ 从原图生成图标各尺寸"
+swift "$ROOT/tools/IconGenerator.swift" "$SOURCE" "$BUILD"
 
 echo "▸ 打包 .icns"
-iconutil -c icns "$BUILD/AppIcon.iconset" -o "$OUT"
+iconutil -c icns "$BUILD/AppIcon.iconset" -o "$BUILD/AppIcon.icns"
+mv "$BUILD/AppIcon.icns" "$OUT"
 
-rm -rf "$BUILD"
-echo
 echo "✅ 图标已生成：$OUT"
-ls -lh "$OUT" | awk '{print "   体积：" $5}'
