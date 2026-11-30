@@ -52,14 +52,7 @@ enum DailyNote {
     /// completion 回传笔记 ID，失败回传空串。
     static func append(entry: String, completion: @escaping (String) -> Void) {
         let id = todayID()
-        NoteStore.shared.ensureNote(id)
-
-        if let editor = NoteWindowManager.shared.editor(for: id) {
-            editor.appendMarkdown(entry) { ok in
-                completion(ok ? id : "")
-            }
-        } else {
-            let ok = NoteStore.shared.appendText(entry, to: id)
+        NoteWindowManager.shared.appendDailyCapture(to: id, markdown: entry) { ok in
             completion(ok ? id : "")
         }
     }

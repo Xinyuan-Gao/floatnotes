@@ -1,15 +1,27 @@
 import AppKit
 import Darwin
 
-/// 极简笔记存储：以 Markdown 为唯一真源，落盘到 ~/Documents/悬浮笔记/。
+/// 极简笔记存储：以当前目录里的 Markdown 为唯一真源。
 /// 写盘采用「临时文件 + 原子替换」，避免崩溃写坏文件。
 final class NoteStore {
 
     static let shared = NoteStore()
     static let didChange = Notification.Name("FloatNotesStoreDidChange")
 
-    let root: URL
-    let attachmentsDir: URL
+    private var directory: URL
+    private let directoryLock = NSLock()
+    var root: URL { directoryLock.withLock { directory } }
+    var attachmentsDir: URL { root.appendingPathComponent("attachments", isDirectory: true) }
+
+    /// 隔离验收可以覆盖默认路径，并在测试目录间正常切换。
+    static let defaultRoot: URL = {
+        if let path = ProcessInfo.processInfo.environment["FLOATNOTES_DEFAULT_NOTES_DIRECTORY"],
+           !path.isEmpty {
+            return normalizedDirectory(URL(fileURLWithPath: path, isDirectory: true))
+        }
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        return normalizedDirectory(docs.appendingPathComponent("悬浮笔记", isDirectory: true))
+    }()
     private var dirty: [String: String] = [:]
     private var flushTimer: Timer?
     private let debounce: TimeInterval = 0.4
@@ -19,11 +31,78 @@ final class NoteStore {
     static var pendingWriteError: String?
 
     private init() {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        root = docs.appendingPathComponent("悬浮笔记", isDirectory: true)
-        attachmentsDir = root.appendingPathComponent("attachments", isDirectory: true)
-        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(at: attachmentsDir, withIntermediateDirectories: true)
+        directory = Settings.shared.notesDirectoryPath.map {
+            Self.normalizedDirectory(URL(fileURLWithPath: $0, isDirectory: true))
+        } ?? Self.defaultRoot
+        if directory == Self.defaultRoot {
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        try? FileManager.default.createDirectory(at: attachmentsDir, withIntermediateDirectories: false)
+    }
+
+    enum DirectoryChangeError: LocalizedError {
+        case unavailable(URL)
+        case unwritable(URL)
+        case busy
+        case unsaved
+        case watchingFailed(URL)
+
+        var errorDescription: String? {
+            switch self {
+            case .unavailable(let url): return "文件夹不存在或不可访问：\(url.path)"
+            case .unwritable(let url): return "没有写入文件夹的权限，或文件夹无法使用：\(url.path)"
+            case .busy: return "正在处理笔记，请稍后再切换存储位置。"
+            case .unsaved: return "有笔记尚未保存。请检查当前目录的权限或可用空间后重试。"
+            case .watchingFailed(let url): return "无法监听所选文件夹的变动：\(url.path)"
+            }
+        }
+    }
+
+    private static func normalizedDirectory(_ url: URL) -> URL {
+        URL(fileURLWithPath: url.resolvingSymlinksInPath().standardizedFileURL.path, isDirectory: true)
+    }
+
+    static func prepareDirectory(_ requested: URL?) throws -> URL {
+        let fm = FileManager.default
+        let target = requested.map(normalizedDirectory) ?? defaultRoot
+        if requested == nil {
+            do {
+                try fm.createDirectory(at: target, withIntermediateDirectories: true)
+            } catch {
+                throw DirectoryChangeError.unwritable(target)
+            }
+        }
+        var isDirectory = ObjCBool(false)
+        guard fm.fileExists(atPath: target.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            throw DirectoryChangeError.unavailable(target)
+        }
+        guard fm.isWritableFile(atPath: target.path) else { throw DirectoryChangeError.unwritable(target) }
+
+        let attachments = target.appendingPathComponent("attachments", isDirectory: true)
+        do {
+            if !fm.fileExists(atPath: attachments.path) {
+                try fm.createDirectory(at: attachments, withIntermediateDirectories: false)
+            }
+            let attributes = try fm.attributesOfItem(atPath: attachments.path)
+            guard attributes[.type] as? FileAttributeType == .typeDirectory,
+                  fm.isWritableFile(atPath: attachments.path) else {
+                throw DirectoryChangeError.unwritable(attachments)
+            }
+        } catch {
+            throw DirectoryChangeError.unwritable(attachments)
+        }
+        return target
+    }
+
+    /// 只在所有笔记成功写入并关闭后切换。旧目录的计时器和自写记录一并废弃。
+    func activateDirectory(_ target: URL) {
+        precondition(dirty.isEmpty)
+        flushTimer?.invalidate()
+        flushTimer = nil
+        dirty.removeAll()
+        lastWritten.removeAll()
+        selfWrites.removeAll()
+        directoryLock.withLock { directory = target }
     }
 
     // MARK: - 附件（粘贴的图片）
@@ -60,7 +139,7 @@ final class NoteStore {
     /// 删除一个附件文件（自检清理用）
     func deleteAttachment(_ filename: String) {
         let target = attachmentsDir.appendingPathComponent(filename).standardizedFileURL
-        guard target.path.hasPrefix(attachmentsDir.standardizedFileURL.path) else { return }
+        guard target.deletingLastPathComponent() == attachmentsDir.standardizedFileURL else { return }
         try? FileManager.default.removeItem(at: target)
     }
 
@@ -138,9 +217,9 @@ final class NoteStore {
         if !base.hasSuffix("\n") { base += "\n" }
 
         let merged = base + "\n" + text
+        guard writeNow(id, merged) else { return false }
         dirty.removeValue(forKey: id)
-        flushTimer?.invalidate()
-        return writeNow(id, merged)
+        return true
     }
 
     // MARK: - 改名和删除
@@ -227,7 +306,7 @@ final class NoteStore {
         if (try? FileManager.default.removeItem(at: url(for: id))) != nil { notifyChanged() }
     }
 
-    private func notifyChanged() {
+    func notifyChanged() {
         NotificationCenter.default.post(name: Self.didChange, object: self)
     }
 

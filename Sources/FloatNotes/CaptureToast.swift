@@ -8,7 +8,7 @@ final class CaptureToast {
 
     static let shared = CaptureToast()
 
-    private var panel: NSPanel?
+    private(set) var panel: NSPanel?
     private var view: ToastView?
     private var dismissWork: DispatchWorkItem?
     private var presentationID = 0
@@ -44,6 +44,10 @@ final class CaptureToast {
     /// 自检 / 调试用
     var isShowing: Bool { panel?.isVisible ?? false }
 
+    func applySharingSetting() {
+        panel?.sharingType = Settings.shared.windowSharingType
+    }
+
     func hide() {
         dismissWork?.cancel()
         guard let panel, panel.isVisible else { return }
@@ -73,6 +77,7 @@ final class CaptureToast {
         p.isReleasedWhenClosed = false
         p.ignoresMouseEvents = false
         p.title = "悬浮笔记提示"
+        p.sharingType = Settings.shared.windowSharingType
 
         let v = ToastView(frame: p.contentView?.bounds ?? .zero)
         p.contentView = v

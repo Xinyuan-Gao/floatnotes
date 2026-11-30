@@ -8,7 +8,7 @@ import WebKit
 ///   floatnotes://bgthumb/<文件名>      → 背景缩略图（设置面板用）
 ///
 /// 为什么需要它：粘贴图片后编辑器要把图片显示出来，而图片存在
-/// `~/Documents/悬浮笔记/attachments/`，在 `file://` 页面里既跨了目录
+/// 当前笔记目录的 `attachments/`，在 `file://` 页面里既跨了目录
 /// 又受 WebKit 的本地文件读取限制。走自定义 scheme 就没有这些约束，
 /// 也不用起本地 HTTP 服务。
 final class EditorSchemeHandler: NSObject, WKURLSchemeHandler {
@@ -16,14 +16,14 @@ final class EditorSchemeHandler: NSObject, WKURLSchemeHandler {
     static let scheme = "floatnotes"
 
     private let editorDir: URL
-    private let attachmentsDir: URL
+    private let attachmentsDirProvider: () -> URL
     private let backgroundsDir: URL?
     private let thumbsDir: URL?
 
-    init(editorDir: URL, attachmentsDir: URL,
+    init(editorDir: URL, attachmentsDirProvider: @escaping () -> URL = { NoteStore.shared.attachmentsDir },
          backgroundsDir: URL? = nil, thumbsDir: URL? = nil) {
         self.editorDir = editorDir
-        self.attachmentsDir = attachmentsDir
+        self.attachmentsDirProvider = attachmentsDirProvider
         self.backgroundsDir = backgroundsDir
         self.thumbsDir = thumbsDir
     }
@@ -37,7 +37,7 @@ final class EditorSchemeHandler: NSObject, WKURLSchemeHandler {
         let root: URL
         switch url.host {
         case "editor":  root = editorDir
-        case "media":   root = attachmentsDir
+        case "media":   root = attachmentsDirProvider()
         case "bg":      guard let d = backgroundsDir else {
                             task.didFailWithError(fail("没有配置背景目录")); return
                         }
@@ -52,9 +52,10 @@ final class EditorSchemeHandler: NSObject, WKURLSchemeHandler {
         }
 
         // 防目录穿越
-        let relative = url.path.removingPercentEncoding ?? url.path
-        let target = root.appendingPathComponent(relative).standardizedFileURL
-        guard target.path.hasPrefix(root.standardizedFileURL.path) else {
+        let relative = url.path
+        let directory = root.resolvingSymlinksInPath().standardizedFileURL
+        let target = directory.appendingPathComponent(relative).resolvingSymlinksInPath().standardizedFileURL
+        guard target.path.hasPrefix(directory.path + "/") else {
             task.didFailWithError(fail("路径越界: \(relative)"))
             return
         }

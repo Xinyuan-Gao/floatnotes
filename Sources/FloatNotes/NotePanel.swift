@@ -52,6 +52,7 @@ final class NotePanel: NSPanel {
             defer: false
         )
         applyFloating(level: level)
+        sharingType = Settings.shared.windowSharingType
 
         title = noteID
         titleVisibility = .hidden
@@ -430,6 +431,7 @@ final class FloatingBallPanel: NSPanel {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
+        sharingType = Settings.shared.windowSharingType
         // ★ 必须关掉：AppKit 自带的「拖背景移动窗口」会和下面手写的拖动同时生效，
         //   两个机制一起移动窗口，手感就是抖的、跟不上的。
         isMovableByWindowBackground = false

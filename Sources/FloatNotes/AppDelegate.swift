@@ -301,6 +301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ) { [weak self] _ in
             self?.applyBallSettings()
             self?.applyActivationPolicy()
+            CaptureToast.shared.applySharingSetting()
         }
 
         NotificationCenter.default.addObserver(
@@ -653,6 +654,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pin.target = self
         menu.addItem(pin)
 
+        let privacy = NSMenuItem(title: "投屏时隐藏悬浮窗",
+                                 action: #selector(toggleScreenSharePrivacy), keyEquivalent: "")
+        privacy.target = self
+        privacy.state = Settings.shared.hideInScreenShare ? .on : .off
+        menu.addItem(privacy)
+
         let pinnedCount = PinnedImageManager.shared.count
         if pinnedCount > 0 {
             let closePins = NSMenuItem(
@@ -838,6 +845,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 响应设置变化：显隐 + 贴边
     private func applyBallSettings() {
         guard let panel = ballPanel else { return }
+        panel.sharingType = Settings.shared.windowSharingType
 
         guard Settings.shared.showFloatingBall else {
             panel.orderOut(nil)
@@ -912,6 +920,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func deleteRecent(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
+        let directory = NoteStore.shared.root
         let alert = NSAlert()
         alert.messageText = "删除「\(id)」？"
         alert.informativeText = "笔记文件会被移到废纸篓，可以恢复。"
@@ -919,7 +928,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.addButton(withTitle: "取消")
         alert.alertStyle = .warning
         NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard alert.runModal() == .alertFirstButtonReturn, NoteStore.shared.root == directory else { return }
 
         NoteWindowManager.shared.moveNoteToTrash(id) { result in
             if case .failure(let error) = result {
@@ -957,6 +966,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Self.log("[settings] 置顶层级 → \(lvl.rawValue) (\(lvl.level.rawValue))")
     }
 
+    @objc private func toggleScreenSharePrivacy() {
+        Settings.shared.hideInScreenShare.toggle()
+    }
+
     @objc private func openSettings() { SettingsWindowController.shared.show() }
 
     @objc private func openNoteLibrary() {
@@ -974,13 +987,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - M2 动作
 
     private func startWatchingNotes() {
-        let w = NoteWatcher(path: NoteStore.shared.root.path)
-        w.start { ids in
+        let root = NoteStore.shared.root
+        watcher?.stop()
+        watcher = makeWatcher(for: root)
+        if watcher != nil { Self.log("[sync] 已监听 \(root.path)") }
+    }
+
+    private func makeWatcher(for root: URL) -> NoteWatcher? {
+        let w = NoteWatcher(path: root.path)
+        return w.start { [weak self, weak w] ids in
+            guard let w, self?.watcher === w else { return }
             NoteWindowManager.shared.reloadFromDisk(ids)
-            NoteLibraryWindow.shared.reloadNotes()
+            NoteStore.shared.notifyChanged()
+        } ? w : nil
+    }
+
+    func changeNotesDirectory(to requested: URL?, completion: @escaping (Result<Void, Error>) -> Void) {
+        let manager = NoteWindowManager.shared
+        let store = NoteStore.shared
+        guard !manager.isChangingNotesDirectory else {
+            completion(.failure(NoteStore.DirectoryChangeError.busy))
+            return
         }
-        watcher = w
-        Self.log("[sync] 已监听 \(NoteStore.shared.root.path)")
+        let target: URL
+        do {
+            target = try NoteStore.prepareDirectory(requested)
+        } catch {
+            completion(.failure(error))
+            return
+        }
+        let savedPath = target == NoteStore.defaultRoot ? nil : target.path
+        guard target != store.root else {
+            Settings.shared.notesDirectoryPath = savedPath
+            completion(.success(()))
+            return
+        }
+
+        SearchWindowController.shared.close()
+        TriageWindowController.shared.close()
+        var replacement: NoteWatcher?
+        manager.changeNotesDirectory(prepare: {
+            let currentTarget = try NoteStore.prepareDirectory(requested)
+            guard target == currentTarget, let newWatcher = self.makeWatcher(for: target) else {
+                throw NoteStore.DirectoryChangeError.watchingFailed(target)
+            }
+            replacement = newWatcher
+        }, activate: {
+            self.watcher?.stop()
+            self.watcher = replacement
+            store.activateDirectory(target)
+            Settings.shared.notesDirectoryPath = savedPath
+            store.notifyChanged()
+            Self.log("[sync] 已切换笔记目录并重新监听 \(target.path)")
+        }, completion: completion)
     }
 
     /// ⌥⌘E：抓取当前原文选区，按设置存入今日笔记或新建摘录笔记。
@@ -994,7 +1053,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func startSelectionCapture(from source: SelectionCapture.Source?, trigger: CaptureTrigger) {
-        guard !captureInProgress else { return }
+        guard !captureInProgress, !NoteWindowManager.shared.isChangingNotesDirectory else { return }
+        let directory = NoteStore.shared.root
         captureInProgress = true
         Self.log("[capture] 触发=\(trigger.rawValue) 来源快照=\(source?.appName ?? "无")")
         Task { @MainActor [weak self] in
@@ -1006,6 +1066,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             switch await SelectionCapture.capture(from: source) {
             case .success(let selection):
+                guard NoteStore.shared.root == directory, !NoteWindowManager.shared.isChangingNotesDirectory else {
+                    CaptureToast.shared.show("笔记目录已更改，请重新划词", accent: .systemOrange)
+                    return
+                }
                 self.saveCapturedSelection(selection, from: source)
             case .failure(let reason):
                 self.showSelectionCaptureFailure(reason, trigger: trigger)
@@ -1097,7 +1161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     // 位图是物理像素（Retina 上是 2 倍）。这里按「屏幕点」尺寸建 NSImage，
                     // 显示出来才是原本的视觉大小，而不是被放大一倍。
                     let nsImage = NSImage(cgImage: image, size: cocoaRect.size)
-                    PinnedImageManager.shared.pin(nsImage, sourceRect: cocoaRect)
+                    PinnedImageManager.shared.pin(nsImage, sourceRect: cocoaRect, original: image)
                     Self.log("[pin] 已固定 \(image.width)×\(image.height) 像素 "
                            + "（\(Int(cocoaRect.width))×\(Int(cocoaRect.height)) pt）")
                 }
@@ -1173,10 +1237,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func restartApp() { relaunchApp() }
 
     @objc private func openTriage() {
+        guard !NoteWindowManager.shared.isChangingNotesDirectory else { return }
         TriageWindowController.shared.toggle()
     }
 
     @objc private func openTodayNote() {
+        guard !NoteWindowManager.shared.isChangingNotesDirectory else { return }
         let id = DailyNote.todayID()
         NoteStore.shared.ensureNote(id)
         NoteWindowManager.shared.open(id)
@@ -1204,9 +1270,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func searchNotes() { SearchWindowController.shared.toggle() }
+    @objc private func searchNotes() {
+        guard !NoteWindowManager.shared.isChangingNotesDirectory else { return }
+        SearchWindowController.shared.toggle()
+    }
 
     @objc private func cleanupAttachments() {
+        guard !NoteWindowManager.shared.isChangingNotesDirectory else { return }
+        let directory = NoteStore.shared.root
         let preview = AttachmentGC.collect(dryRun: true)
         guard preview.removed > 0 else {
             let a = NSAlert()
@@ -1225,7 +1296,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         a.addButton(withTitle: "移到废纸篓")
         a.addButton(withTitle: "取消")
         NSApp.activate(ignoringOtherApps: true)
-        guard a.runModal() == .alertFirstButtonReturn else { return }
+        guard a.runModal() == .alertFirstButtonReturn,
+              NoteStore.shared.root == directory,
+              !NoteWindowManager.shared.isChangingNotesDirectory else { return }
 
         var moved = 0
         for name in preview.removedNames {
@@ -2516,9 +2589,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let manager = NoteWindowManager.shared
         if let panel = manager.panel(for: Self.selftestID),
-           let menu = statusItem?.menu {
-            let otherID = NoteStore.shared.uniqueNoteID(base: "窗口状态自检")
-            let other = manager.open(otherID, focus: false)
+           let menu = statusItem?.menu,
+           let other = manager.open(NoteStore.shared.uniqueNoteID(base: "窗口状态自检"), focus: false) {
+            let otherID = other.noteID
             panel.setPinnedOnTop(false)
             let fontSize = Settings.shared.noteFontSize
             Settings.shared.noteFontSize = fontSize == 18 ? 20 : 18
@@ -2727,6 +2800,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settingsBackup = [
             "showFloatingBall": Settings.shared.showFloatingBall,
             "coverMenuBar": Settings.shared.coverMenuBar,
+            "hideInScreenShare": Settings.shared.hideInScreenShare,
             "noteFontFamily": Settings.shared.noteFontFamily,
             "noteFontSize": Settings.shared.noteFontSize,
             "noteBackground": Settings.shared.noteBackground,
@@ -2749,6 +2823,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func restoreSettings() {
         if let v = settingsBackup["showFloatingBall"] as? Bool { Settings.shared.showFloatingBall = v }
         if let v = settingsBackup["coverMenuBar"] as? Bool { Settings.shared.coverMenuBar = v }
+        if let v = settingsBackup["hideInScreenShare"] as? Bool { Settings.shared.hideInScreenShare = v }
         if let v = settingsBackup["noteFontFamily"] as? String { Settings.shared.noteFontFamily = v }
         if let v = settingsBackup["noteFontSize"] as? Double { Settings.shared.noteFontSize = v }
         if let saved = settingsBackup["textStylePreferences"] as? [String: Any] {
@@ -3541,6 +3616,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Self.log("[selftest] 没有权限，跳过实际截取（这不算失败，但功能不可用）")
             finish(ok: problems.isEmpty, reason: problems.joined(separator: "; ")); return
         }
+        Settings.shared.hideInScreenShare = false
 
         // B. 框选遮罩：验证「拖出选区 → 还能移动/改大小 → 确认才截」这套交互
         CaptureOverlay.shared.begin { [weak self] rect in
@@ -3705,7 +3781,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// D. 固定成窗口
     private func stage19b(image: CGImage, cocoaRect: NSRect) {
         let nsImage = NSImage(cgImage: image, size: cocoaRect.size)
-        let panel = PinnedImageManager.shared.pin(nsImage, sourceRect: cocoaRect)
+        let panel = PinnedImageManager.shared.pin(nsImage, sourceRect: cocoaRect, original: image)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             self?.stage19c(panel: panel, nsImage: nsImage)
         }
@@ -3724,6 +3800,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                + "可浮全屏=\(cb.contains(.fullScreenAuxiliary))")
         if !ok { problems.append("固定窗口的置顶/跨屏属性不对") }
 
+        checkWindowSharing(panel: panel, nsImage: nsImage)
+    }
+
+    private func checkWindowSharing(panel: PinnedImagePanel, nsImage: NSImage) {
+        guard let note = NoteWindowManager.shared.panel(for: Self.selftestID), let ball = ballPanel else {
+            problems.append("投屏隐私测试缺少笔记窗或悬浮球")
+            continuePinnedImageTest(nsImage)
+            return
+        }
+        let toast = CaptureToast.shared
+        toast.show("投屏隐私自检")
+        let windows: [NSWindow] = [note, panel, ball] + [toast.panel].compactMap { $0 }
+        let sharingStates: () -> [Int?] = {
+            let entries = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] ?? []
+            return windows.map { window in
+                let entry = entries.first {
+                    ($0[kCGWindowNumber as String] as? NSNumber)?.intValue == window.windowNumber
+                }
+                return (entry?[kCGWindowSharingState as String] as? NSNumber)?.intValue
+            }
+        }
+
+        let before = windows.map(\.sharingType)
+        toggleScreenSharePrivacy()
+        let privateStates = windows.map(\.sharingType)
+        let cgStates = sharingStates()
+        let newNote = NotePanel(noteID: "投屏隐私自检", frame: note.frame)
+        let newPin = PinnedImageManager.shared.pin(nsImage, sourceRect: nil)
+        let newPrivate = newNote.sharingType == .none && newPin.sharingType == .none
+        newNote.close()
+        newPin.close()
+
+        toggleScreenSharePrivacy()
+        let after = windows.map(\.sharingType)
+        let cgRestored = sharingStates()
+        toast.hide()
+        let privateOK = windows.count == 4 && privateStates.allSatisfy { $0 == .none } && newPrivate
+        let publicOK = before.allSatisfy { $0 == .readOnly } && after.allSatisfy { $0 == .readOnly }
+        Self.log("[selftest] 投屏隐私（笔记/钉图/球/提示）：隐藏=\(privateOK) 恢复=\(publicOK) "
+                 + "CG窗口共享状态=\(cgStates.map { $0 ?? -1 }) → \(cgRestored.map { $0 ?? -1 })")
+        if !privateOK || !publicOK { problems.append("投屏隐私未同步到已有或新建窗口") }
+        continuePinnedImageTest(nsImage)
+    }
+
+    private func continuePinnedImageTest(_ nsImage: NSImage) {
         // 再钉一张，确认能同时存在多张
         _ = PinnedImageManager.shared.pin(nsImage, sourceRect: nil)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in

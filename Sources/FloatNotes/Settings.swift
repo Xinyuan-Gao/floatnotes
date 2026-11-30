@@ -86,6 +86,7 @@ final class Settings {
     private init() {
         d.register(defaults: [
             "coverMenuBar": false,
+            "hideInScreenShare": false,
             "showFloatingBall": true,
             "ballEdge": "right",
             "launchAtLogin": false,
@@ -113,6 +114,17 @@ final class Settings {
     }
 
     var panelLevel: PanelLevel { coverMenuBar ? .statusBar : .floating }
+
+    var hideInScreenShare: Bool {
+        get { d.bool(forKey: "hideInScreenShare") }
+        set {
+            guard newValue != hideInScreenShare else { return }
+            d.set(newValue, forKey: "hideInScreenShare")
+            notify()
+        }
+    }
+
+    var windowSharingType: NSWindow.SharingType { hideInScreenShare ? .none : .readOnly }
 
     /// 是否在程序坞（Dock）和 ⌘Tab 里显示。
     /// 关掉就是纯菜单栏 App（更安静）；打开则像个普通 App，更好找。
@@ -347,6 +359,18 @@ final class Settings {
             d.removeObject(forKey: "bg.\(id)")
         }
         notify()
+    }
+
+    // MARK: - 存储位置
+
+    /// nil 使用 Documents 下的默认位置。实际切换由 AppDelegate 协调。
+    var notesDirectoryPath: String? {
+        get { d.string(forKey: "notesDirectoryPath").flatMap { $0.isEmpty ? nil : $0 } }
+        set {
+            guard newValue != notesDirectoryPath else { return }
+            d.set(newValue, forKey: "notesDirectoryPath")
+            notify()
+        }
     }
 
     // MARK: - 首次启动

@@ -10,6 +10,7 @@ final class NoteWatcher {
     private var stream: FSEventStreamRef?
     private let path: String
     private let queue = DispatchQueue(label: "com.xy.floatnotes.watcher")
+    private let onWatcherQueue = DispatchSpecificKey<Bool>()
     private var debounce: DispatchWorkItem?
     private var pendingPaths: Set<String> = []
     private var onExternalChange: ((Set<String>) -> Void)?
@@ -19,9 +20,11 @@ final class NoteWatcher {
 
     init(path: String) {
         self.path = Self.canonicalPath(path)
+        queue.setSpecific(key: onWatcherQueue, value: true)
     }
 
-    func start(onExternalChange: @escaping (Set<String>) -> Void) {
+    @discardableResult
+    func start(onExternalChange: @escaping (Set<String>) -> Void) -> Bool {
         self.onExternalChange = onExternalChange
 
         var context = FSEventStreamContext(
@@ -46,25 +49,40 @@ final class NoteWatcher {
             flags
         ) else {
             NSLog("[NoteWatcher] FSEventStreamCreate 失败")
-            return
+            return false
         }
 
         self.stream = stream
         FSEventStreamSetDispatchQueue(stream, queue)
         if !FSEventStreamStart(stream) {
             NSLog("[NoteWatcher] FSEventStreamStart 失败")
+            stop()
+            return false
         }
+        return true
     }
 
     func stop() {
+        onExternalChange = nil
         guard let stream else { return }
         FSEventStreamStop(stream)
         FSEventStreamInvalidate(stream)
         FSEventStreamRelease(stream)
         self.stream = nil
+        if DispatchQueue.getSpecific(key: onWatcherQueue) == true {
+            clearPendingEvents()
+        } else {
+            queue.sync { clearPendingEvents() }
+        }
     }
 
     deinit { stop() }
+
+    private func clearPendingEvents() {
+        debounce?.cancel()
+        debounce = nil
+        pendingPaths.removeAll()
+    }
 
     // MARK: - 事件路径解码
     //
@@ -111,6 +129,7 @@ final class NoteWatcher {
     }
 
     private func reportExternalChanges(in paths: Set<String>) {
+        guard let onExternalChange else { return }
         let store = NoteStore.shared
         let now = Date()
         let ids = Set(paths.compactMap { path -> String? in
@@ -124,7 +143,7 @@ final class NoteWatcher {
             }
             return id
         })
-        if !ids.isEmpty { onExternalChange?(ids) }
+        if !ids.isEmpty { onExternalChange(ids) }
     }
 
     private static func canonicalPath(_ path: String) -> String {

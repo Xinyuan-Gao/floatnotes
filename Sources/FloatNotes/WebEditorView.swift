@@ -65,7 +65,6 @@ final class WebEditorView: NSView {
             let res = Bundle.main.resourceURL
             let handler = EditorSchemeHandler(
                 editorDir: dir,
-                attachmentsDir: NoteStore.shared.attachmentsDir,
                 backgroundsDir: res?.appendingPathComponent("backgrounds"),
                 thumbsDir: res?.appendingPathComponent("background-thumbs")
             )
@@ -175,6 +174,17 @@ final class WebEditorView: NSView {
     func resumeEditing() {
         acceptsChanges = true
         setEditable(true)
+    }
+
+    /// 已关窗的 WebKit 回调可能仍在队列里，先断开读写桥再释放窗口。
+    func detachFromNote() {
+        acceptsChanges = false
+        onReady = nil
+        onChange = nil
+        onTextStyleChange = nil
+        onFormatBarRequest = nil
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "floatnotes")
+        webView.stopLoading()
     }
 
     func setFormatBarVisible(_ visible: Bool) {
@@ -362,7 +372,7 @@ extension WebEditorView: WKScriptMessageHandler {
             }
 
         case "upload":
-            handleUpload(body)
+            if acceptsChanges { handleUpload(body) }
 
         case "log":
             onLog?("[editor] \(body["text"] as? String ?? "")")

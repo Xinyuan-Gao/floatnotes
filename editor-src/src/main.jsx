@@ -39,10 +39,11 @@ const prefersDark = () =>
 // 图片不在浏览器里存 base64，而是交给 Swift 落盘到附件目录，
 // 回传文件名后拼成 floatnotes://media/<名>，由自定义 scheme 提供。
 const pendingUploads = new Map();
+const activeUploads = new Set();
 let uploadSeq = 0;
 
 function requestUpload(file) {
-  return new Promise((resolve) => {
+  const upload = new Promise((resolve) => {
     const id = "u" + ++uploadSeq;
     const cleanup = () => pendingUploads.delete(id);
 
@@ -80,6 +81,10 @@ function requestUpload(file) {
     };
     reader.readAsDataURL(file);
   });
+  activeUploads.add(upload);
+  const cleanup = () => activeUploads.delete(upload);
+  upload.then(cleanup, cleanup);
+  return upload;
 }
 
 // ── 编辑器 ─────────────────────────────────────────────────
@@ -921,6 +926,8 @@ function App() {
         void emitChange();
       },
       async flushForClose() {
+        // 上传中的图片会在 Swift 回传文件名后写进文档。
+        await Promise.all(activeUploads);
         await loadInFlight.current;
         // Swift 已收到这一版时，由它同步刷掉已排队的防抖写入。
         if (postedRevision.current === saveRevision.current) return null;
@@ -1293,6 +1300,7 @@ function App() {
     };
 
     const onPaste = async (e) => {
+      if (!editor.isEditable) return;
       const dt = e.clipboardData;
       if (!dt) return;
 
@@ -1322,6 +1330,7 @@ function App() {
     // 拖拽图片进来走的是另一条路（drop 而不是 paste），
     // BlockNote 自己那套会建成「文件附件」块。这里一并接管，保持和粘贴一致。
     const onDrop = async (e) => {
+      if (!editor.isEditable) return;
       const dt = e.dataTransfer;
       if (!dt) return;
       const files = Array.from(dt.files || []);

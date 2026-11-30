@@ -26,6 +26,7 @@ private final class NoteLibraryModel: ObservableObject {
     private let readQueue = DispatchQueue(label: "com.xy.floatnotes.library", qos: .userInitiated)
     private var pendingRead: DispatchWorkItem?
     private var readRevision = 0
+    private var loadedDirectory: URL?
 
     var visibleNotes: [LibraryNote] {
         let key = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -41,6 +42,13 @@ private final class NoteLibraryModel: ObservableObject {
 
     func reload() {
         pendingRead?.cancel()
+        let directory = NoteStore.shared.root
+        if directory != loadedDirectory {
+            loadedDirectory = directory
+            loaded = false
+            notes = []
+            selection = nil
+        }
         readRevision += 1
         let revision = readRevision
         let work = DispatchWorkItem { [weak self] in
@@ -330,6 +338,7 @@ final class NoteLibraryWindow {
 
     private func beginRename(_ id: String) {
         guard let window else { return }
+        let directory = NoteStore.shared.root
         let alert = NSAlert()
         alert.messageText = "重命名笔记"
         alert.informativeText = "输入「\(id)」的新名称。"
@@ -343,7 +352,7 @@ final class NoteLibraryWindow {
         alert.window.initialFirstResponder = field
 
         alert.beginSheetModal(for: window) { [weak self] response in
-            guard response == .alertFirstButtonReturn else { return }
+            guard response == .alertFirstButtonReturn, NoteStore.shared.root == directory else { return }
             NoteWindowManager.shared.renameNote(id, to: field.stringValue) { result in
                 switch result {
                 case .success(let newID):
@@ -358,6 +367,7 @@ final class NoteLibraryWindow {
 
     private func confirmDelete(_ id: String) {
         guard let window else { return }
+        let directory = NoteStore.shared.root
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "删除「\(id)」？"
@@ -365,7 +375,7 @@ final class NoteLibraryWindow {
         alert.addButton(withTitle: "移到废纸篓")
         alert.addButton(withTitle: "取消")
         alert.beginSheetModal(for: window) { [weak self] response in
-            guard response == .alertFirstButtonReturn else { return }
+            guard response == .alertFirstButtonReturn, NoteStore.shared.root == directory else { return }
             NoteWindowManager.shared.moveNoteToTrash(id) { result in
                 switch result {
                 case .success:

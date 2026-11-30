@@ -8,6 +8,7 @@ extension Notification.Name {
 /// 设置项的 SwiftUI 模型：读写都落到 Settings（UserDefaults）
 final class SettingsModel: ObservableObject {
     @Published var coverMenuBar: Bool        { didSet { Settings.shared.coverMenuBar = coverMenuBar } }
+    @Published var hideInScreenShare: Bool   { didSet { Settings.shared.hideInScreenShare = hideInScreenShare } }
     @Published var showFloatingBall: Bool    { didSet { Settings.shared.showFloatingBall = showFloatingBall } }
     @Published var ballEdge: String          { didSet { Settings.shared.ballEdge = ballEdge } }
     @Published var launchBehavior: String   { didSet { Settings.shared.launchBehavior = launchBehavior } }
@@ -28,10 +29,13 @@ final class SettingsModel: ObservableObject {
     @Published var noteBackground: String    { didSet { Settings.shared.noteBackground = noteBackground } }
 
     @Published var launchAtLoginNote: String = LaunchAtLogin.statusDescription
+    @Published private(set) var notesDirectory = NoteStore.shared.root
+    @Published private(set) var isChangingNotesDirectory = false
 
     init() {
         let s = Settings.shared
         coverMenuBar = s.coverMenuBar
+        hideInScreenShare = s.hideInScreenShare
         showFloatingBall = s.showFloatingBall
         ballEdge = s.ballEdge
         launchBehavior = s.launchBehavior
@@ -54,6 +58,21 @@ final class SettingsModel: ObservableObject {
         if noteFontSize != settings.noteFontSize { noteFontSize = settings.noteFontSize }
         if noteFontFamily != settings.noteFontFamily { noteFontFamily = settings.noteFontFamily }
     }
+
+    func refreshNotesDirectory() {
+        let directory = NoteStore.shared.root
+        if notesDirectory != directory { notesDirectory = directory }
+    }
+
+    func switchNotesDirectory(to url: URL?, completion: @escaping (Result<Void, Error>) -> Void) {
+        guard let delegate = NSApp.delegate as? AppDelegate else { return }
+        isChangingNotesDirectory = true
+        delegate.changeNotesDirectory(to: url) { result in
+            self.refreshNotesDirectory()
+            self.isChangingNotesDirectory = false
+            completion(result)
+        }
+    }
 }
 
 struct SettingsView: View {
@@ -61,6 +80,16 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
+            storageLocationSection
+
+            Section {
+                Toggle("共享屏幕或录屏时隐藏悬浮窗", isOn: $model.hideInScreenShare)
+                Text("尝试从共享画面隐藏悬浮笔记、钉图、悬浮球和提示。第三方会议或录屏软件可能仍会捕获这些窗口，请以共享预览为准。")
+                    .font(.caption).foregroundStyle(.secondary)
+            } header: {
+                Label("投屏隐私", systemImage: "eye.slash")
+            }
+
             Section {
                 Toggle("盖住菜单栏和程序坞", isOn: $model.coverMenuBar)
                 Text(model.coverMenuBar
@@ -185,22 +214,6 @@ struct SettingsView: View {
             }
 
             Section {
-                HStack {
-                    Button("打开笔记文件夹") {
-                        NSWorkspace.shared.open(NoteStore.shared.root)
-                    }
-                    Button("打开附件文件夹") {
-                        NSWorkspace.shared.open(NoteStore.shared.attachmentsDir)
-                    }
-                }
-                Text(NoteStore.shared.root.path)
-                    .font(.caption).foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-            } header: {
-                Label("存储位置", systemImage: "folder")
-            }
-
-            Section {
                 Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 6) {
                     shortcutRow("⌥⌘E", "划词捕获（存入今日笔记 / 弹窗）")
                     shortcutRow("⌥⌘T", "打开今日笔记")
@@ -218,6 +231,32 @@ struct SettingsView: View {
         .onAppear { model.refreshLoginStatus() }
         .onReceive(NotificationCenter.default.publisher(for: Settings.didChange)) { _ in
             model.refreshDefaultTypography()
+            model.refreshNotesDirectory()
+            if model.hideInScreenShare != Settings.shared.hideInScreenShare {
+                model.hideInScreenShare = Settings.shared.hideInScreenShare
+            }
+        }
+    }
+
+    private var storageLocationSection: some View {
+        Section {
+            Text(model.notesDirectory.path)
+                .font(.callout)
+                .textSelection(.enabled)
+            HStack {
+                Button("更改位置…") { SettingsWindowController.shared.chooseNotesDirectory() }
+                Button("恢复默认位置") { SettingsWindowController.shared.switchNotesDirectory(to: nil) }
+                    .disabled(model.notesDirectory == NoteStore.defaultRoot)
+            }
+            .disabled(model.isChangingNotesDirectory)
+            HStack {
+                Button("打开笔记文件夹") { NSWorkspace.shared.open(NoteStore.shared.root) }
+                Button("打开附件文件夹") { NSWorkspace.shared.open(NoteStore.shared.attachmentsDir) }
+            }
+            Text("可将目录选到 iCloud Drive 实现多端同步，或指向 Obsidian 库文件夹直接共库编辑。")
+                .font(.caption).foregroundStyle(.secondary)
+        } header: {
+            Label("存储位置", systemImage: "folder")
         }
     }
 
@@ -269,6 +308,34 @@ final class SettingsWindowController {
     static let shared = SettingsWindowController()
     private var window: NSWindow?
     private let model = SettingsModel()
+
+    func chooseNotesDirectory() {
+        guard let window else { return }
+        let panel = NSOpenPanel()
+        panel.title = "选择笔记存储位置"
+        panel.prompt = "选择"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = NoteStore.shared.root
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let target = panel.url else { return }
+            self?.switchNotesDirectory(to: target)
+        }
+    }
+
+    func switchNotesDirectory(to url: URL?) {
+        model.switchNotesDirectory(to: url) { [weak self] result in
+            guard case .failure(let error) = result, let window = self?.window else { return }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "无法更改笔记存储位置"
+            alert.informativeText = error.localizedDescription
+            alert.addButton(withTitle: "好")
+            alert.beginSheetModal(for: window)
+        }
+    }
 
     func show() {
         if let w = window {

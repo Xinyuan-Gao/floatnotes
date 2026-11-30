@@ -12,6 +12,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     private var notesInOperation: Set<String> = []
     private let noteOperations = DispatchGroup()
     private var savingBeforeQuit = false
+    private(set) var isChangingNotesDirectory = false
 
     var onLog: ((String) -> Void)?
 
@@ -31,19 +32,20 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     /// 当前置顶层级（由设置决定）
     var currentLevel: PanelLevel { Settings.shared.panelLevel }
 
-    /// 当前获得键盘焦点的笔记（菜单里的「当前笔记」操作指向它）
-    private(set) var keyNoteID: String?
+    /// 保留焦点转到目录、钉图或其他 App 前最后活跃的笔记。
+    private var recentNoteIDs: [String] = []
+    var activeNoteID: String? { recentNoteIDs.last }
 
-    /// 有焦点就用焦点笔记，否则用最近打开的那个
-    var activeNoteID: String? {
-        if let k = keyNoteID, panels[k] != nil { return k }
-        return panels.keys.sorted().last
+    private func markActive(_ id: String) {
+        recentNoteIDs.removeAll { $0 == id }
+        recentNoteIDs.append(id)
     }
 
     // MARK: - 打开
 
     @discardableResult
-    func open(_ id: String, focus: Bool = true, prefill: String? = nil) -> NotePanel {
+    func open(_ id: String, focus: Bool = true, prefill: String? = nil) -> NotePanel? {
+        guard !isChangingNotesDirectory, !savingBeforeQuit else { return nil }
         if let existing = panels[id] {
             restoreVisibility()
             if existing.isCollapsed { existing.setCollapsed(false) }
@@ -104,6 +106,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         applyAppearance(to: panel, editor: nil)
 
         panels[id] = panel
+        markActive(id)
         panel.orderFrontRegardless()
         if focus { panel.makeKey() }
 
@@ -161,8 +164,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         notifyChanged()
     }
 
-    func closeAll() {
-        NoteStore.shared.flush()
+    private func closeAll() {
         let open = Array(panels.values)
         for p in open {
             removePanel(p)
@@ -186,6 +188,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
 
     /// 退出时先保存每个编辑器，同时保留打开的笔记供下次恢复。
     func saveBeforeQuitting(completion: @escaping (Bool) -> Void) {
+        guard !isChangingNotesDirectory else { completion(false); return }
         savingBeforeQuit = true
         noteOperations.notify(queue: .main) {
             self.saveAllOpenNotes { saved in
@@ -197,6 +200,36 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
                     self.savingBeforeQuit = false
                 }
                 completion(saved)
+            }
+        }
+    }
+
+    /// 锁住会写入或打开笔记的入口，完成已开始的操作，然后冻结所有编辑器取快照。
+    /// 只有每篇笔记都已落盘并且新目录可用，才会关闭旧窗口并提交切换。
+    func changeNotesDirectory(prepare: @escaping () throws -> Void, activate: @escaping () -> Void,
+                              completion: @escaping (Result<Void, Error>) -> Void) {
+        guard !isChangingNotesDirectory, !savingBeforeQuit else {
+            completion(.failure(NoteStore.DirectoryChangeError.busy))
+            return
+        }
+        isChangingNotesDirectory = true
+        noteOperations.notify(queue: .main) {
+            self.saveAllOpenNotes { saved in
+                let store = NoteStore.shared
+                store.flush()
+                let result = Result {
+                    guard saved, store.pendingWriteCount == 0 else {
+                        throw NoteStore.DirectoryChangeError.unsaved
+                    }
+                    try prepare()
+                    self.closeAll()
+                    activate()
+                }
+                if case .failure = result {
+                    for panel in self.panels.values { panel.editorView?.resumeEditing() }
+                }
+                self.isChangingNotesDirectory = false
+                completion(result)
             }
         }
     }
@@ -264,7 +297,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
             if let panel {
                 self.panels.removeValue(forKey: id)
                 self.panels[renamedID] = panel
-                if self.keyNoteID == id { self.keyNoteID = renamedID }
+                if let index = self.recentNoteIDs.firstIndex(of: id) { self.recentNoteIDs[index] = renamedID }
                 panel.updateNoteID(renamedID)
                 store.saveFrame(panel.frameForPersistence, for: renamedID)
                 self.rememberSession()
@@ -294,6 +327,38 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         }
     }
 
+    /// OCR 和附图共用这一条追加链路。先取未落盘的编辑器内容，再写文件并同步打开的编辑器。
+    func appendCapture(to id: String, markdown: String, completion: @escaping (Bool) -> Void) {
+        performFileChange(for: id, completion: { completion((try? $0.get()) ?? false) }) { panel in
+            let store = NoteStore.shared
+            let editor = panel?.editorView
+            defer { editor?.resumeEditing() }
+            guard store.appendText(markdown, to: id) else { return false }
+            editor?.load(markdown: NoteStore.toEditorForm(store.load(id)))
+            return true
+        }
+    }
+
+    /// 划词仍通过打开的编辑器追加，目录切换等待本次编辑和落盘完成。
+    func appendDailyCapture(to id: String, markdown: String, completion: @escaping (Bool) -> Void) {
+        guard beginNoteOperation(id) else { completion(false); return }
+        let finish: (Bool) -> Void = { saved in
+            self.finishNoteOperation(id)
+            completion(saved)
+        }
+        guard let panel = panels[id], let editor = panel.editorView else {
+            finish(NoteStore.shared.appendText(markdown, to: id))
+            return
+        }
+        editor.appendMarkdown(markdown) { appended in
+            guard appended else { finish(false); return }
+            self.saveBeforeClosing(panel) { saved in
+                editor.resumeEditing()
+                finish(saved)
+            }
+        }
+    }
+
     private func performFileChange<Value>(for id: String,
                                           completion: @escaping (Result<Value, Error>) -> Void,
                                           change: @escaping (NotePanel?) throws -> Value) {
@@ -318,7 +383,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     }
 
     private func beginNoteOperation(_ id: String) -> Bool {
-        guard !savingBeforeQuit, notesInOperation.insert(id).inserted else { return false }
+        guard !savingBeforeQuit, !isChangingNotesDirectory, notesInOperation.insert(id).inserted else { return false }
         noteOperations.enter()
         return true
     }
@@ -338,10 +403,8 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     private func removePanel(_ panel: NotePanel) {
         let id = panel.noteID
         NoteStore.shared.saveFrame(panel.frameForPersistence, for: id)
-        panel.editorView?.onChange = nil
-        panel.editorView?.onTextStyleChange = nil
-        panel.editorView?.onFormatBarRequest = nil
-        if keyNoteID == id { keyNoteID = nil }
+        panel.editorView?.detachFromNote()
+        recentNoteIDs.removeAll { $0 == id }
         panels.removeValue(forKey: id)
     }
 
@@ -380,7 +443,9 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         let lvl = currentLevel
         let fs = Settings.shared.noteFontSize
         let family = Settings.shared.noteFontFamily
+        let sharingType = Settings.shared.windowSharingType
         for panel in panels.values {
+            panel.sharingType = sharingType
             if panel.isPinnedOnTop { panel.applyFloating(level: lvl) }
             panel.editorView?.setTextStyles(Settings.shared.textStyles(for: panel.noteID))
             applyAppearance(to: panel, editor: panel.editorView)
@@ -413,6 +478,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     /// 只有当磁盘内容与本 App 最后一次写入的内容不同时才刷新，
     /// 避免把自己刚写的又读回来打断正在输入的用户。
     func reloadFromDisk(_ ids: Set<String>, force: Bool = false) {
+        guard !isChangingNotesDirectory else { return }
         var reloaded: [String] = []
         var skipped: [String] = []
         for id in ids {
@@ -527,7 +593,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
 
     func windowDidBecomeKey(_ notification: Notification) {
         guard let w = notification.object as? NotePanel else { return }
-        keyNoteID = w.noteID
+        markActive(w.noteID)
     }
 
     func windowDidMove(_ notification: Notification) {

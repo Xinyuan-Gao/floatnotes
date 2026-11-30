@@ -104,7 +104,16 @@ enum ScreenCapture {
             config.captureResolution = .best
             config.scalesToFit = false
 
-            let filter = SCContentFilter(display: display, excludingWindows: [])
+            // 只为本应用的截图明确过滤；第三方录屏使用自己的内容过滤器。
+            let privateWindowIDs: Set<CGWindowID> = await MainActor.run {
+                guard Settings.shared.hideInScreenShare else { return [] }
+                return Set(NSApp.windows.compactMap { window in
+                    guard window.sharingType == .none, window.windowNumber > 0 else { return nil }
+                    return CGWindowID(window.windowNumber)
+                })
+            }
+            let excluded = content.windows.filter { privateWindowIDs.contains($0.windowID) }
+            let filter = SCContentFilter(display: display, excludingWindows: excluded)
             return await withCheckedContinuation { cont in
                 SCScreenshotManager.captureImage(
                     contentFilter: filter, configuration: config
