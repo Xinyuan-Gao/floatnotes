@@ -2257,6 +2257,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         backupSettings()
         backupUserNotes()
+        for key in Self.textStylePreferenceKeys { UserDefaults.standard.removeObject(forKey: key) }
         PasteboardSnapshot.logger = { Self.log("[pboard] \($0)") }
 
         // ★ 先把前台拿稳，再开始测。
@@ -2710,6 +2711,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 包括超时和失败——不然用户会发现自己的偏好被悄悄改掉了。
     private var settingsBackup: [String: Any] = [:]
     private var ballFrameBackup: String?
+    private static let textStylePreferenceKeys = [
+        "globalTextStyles", "textStyles.\(selftestID)", "fontFamily.\(selftestID)", "fontSize.\(selftestID)"
+    ]
 
     /// 临时：追踪剪贴板在各阶段之间的变化
     private func traceClipboard(_ tag: String) {
@@ -2733,6 +2737,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // finish() 就跑不到，用户的设置会被永久改掉 —— 之前就真出过这事。
         // 所以落一份盘，并留个「还没还原」的标记，下次启动先把欠的账还上。
         let d = UserDefaults.standard
+        settingsBackup["textStylePreferences"] = Self.textStylePreferenceKeys.reduce(into: [String: Any]()) {
+            $0[$1] = d.object(forKey: $1)
+        }
         d.set(settingsBackup, forKey: Self.backupKey)
         d.set(ballFrameBackup, forKey: Self.backupBallFrameKey)
         d.set(true, forKey: Self.backupPendingKey)
@@ -2744,6 +2751,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let v = settingsBackup["coverMenuBar"] as? Bool { Settings.shared.coverMenuBar = v }
         if let v = settingsBackup["noteFontFamily"] as? String { Settings.shared.noteFontFamily = v }
         if let v = settingsBackup["noteFontSize"] as? Double { Settings.shared.noteFontSize = v }
+        if let saved = settingsBackup["textStylePreferences"] as? [String: Any] {
+            for key in Self.textStylePreferenceKeys { UserDefaults.standard.set(saved[key], forKey: key) }
+        }
         if let v = settingsBackup["noteBackground"] as? String { Settings.shared.noteBackground = v }
         if let f = ballFrameBackup {
             UserDefaults.standard.set(f, forKey: "ballFrame")
@@ -2804,17 +2814,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // B. 字体真的作用到编辑器上（读 WebKit 的计算样式）
         Settings.shared.noteFontFamily = "kaiti"
+        Settings.shared.noteFontSize = 21
         guard let ed = NoteWindowManager.shared.editor(for: Self.selftestID) else {
             problems.append("字体检查：拿不到编辑器")
             stage13c(); return
         }
-        // 同时验证「字体」和「字号」都真的作用到了编辑器上
-        ed.setFontFamily(FontCatalog.css(for: "kaiti"))
-        ed.setFontSize(21)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
             let js = """
             (() => {
-              const el = document.querySelector('.bn-editor');
+              const el = document.querySelector('.bn-editor [data-content-type="paragraph"] .bn-inline-content');
               if (!el) return 'null';
               const cs = getComputedStyle(el);
               return JSON.stringify({ family: cs.fontFamily, size: cs.fontSize });
@@ -4191,6 +4199,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for (key, expected, message) in toolbarChecks where (o[key] as? Bool) != expected {
             problems.append(message)
         }
+        if o["textStyleSlotOnParagraph"] as? String != "body" ||
+            o["textStyleSlotSwitch"] as? String != "h2" {
+            problems.append("浮条 Aa 未跟随正文或无法切换标题样式")
+        }
         Self.log("[selftest] 格式工具栏探针 = \(json)")
 
         let colorSpan = #"<span style="color:#e03131;background-color:#ffec99">&amp; &lt; &gt; 色彩自检</span>"#
@@ -4252,10 +4264,163 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 Self.log("[selftest] 重开后保留字色、高亮、原始字符和 python 语言 = \(restored)")
                 if !restored { self.problems.append("重开后格式或原始字符没有恢复") }
-                self.finish(ok: self.problems.isEmpty, reason: self.problems.joined(separator: "; "))
+                self.stage24(reopened)
             }
         }
         pollReload()
+    }
+
+    /// 阶段24 · 通过两个工具栏写入偏好，再读取真实块节点的计算样式。
+    private func stage24(_ editor: WebEditorView) {
+        guard !finished else { return }
+        Self.log("[selftest] 阶段24 · 分段字样")
+        Settings.shared.noteFontFamily = "system"
+        Settings.shared.noteFontSize = 16
+        editor.load(markdown: """
+        # 首个样式标题
+
+        第一段正文
+
+        ## 次级样式标题
+
+        第二段正文
+
+        # 第二样式标题
+
+        > 引用样本
+
+        - 列表样本
+        """)
+
+        let script = #"""
+        window.__fnTextStyleProbe = null;
+        (async () => {
+        const pause = (ms = 45) => new Promise(resolve => setTimeout(resolve, ms));
+        async function waitFor(check, label) {
+          for (let n = 0; n < 28; n++) {
+            const result = check();
+            if (result) return result;
+            await pause();
+          }
+          throw Error(label);
+        }
+
+        const all = (selector, node = document) => Array.from(node.querySelectorAll(selector));
+        const menu = () => document.querySelector('.fn-text-style-panel');
+        const floating = () => document.querySelector('.fn-toolbar');
+        const dock = () => document.querySelector('.fn-dock');
+        const byLabel = (root, label) =>
+          [...(root?.querySelectorAll('button') || [])].find(el => el.getAttribute('aria-label') === label);
+        const byTitle = (root, title) =>
+          [...(root?.querySelectorAll('button') || [])].find(el => el.textContent.trim() === title);
+        const nativeVar = (slot, field) => document.documentElement.style
+          .getPropertyValue('--fn-style-' + slot + '-' + field).trim();
+        const press = async (getButton, label) => (await waitFor(getButton, label)).click();
+        const read = (el) => {
+          const v = getComputedStyle(el);
+          return { family: v.fontFamily, size: v.fontSize, weight: v.fontWeight,
+                   style: v.fontStyle, color: v.color };
+        };
+        const snapshot = () => ({
+          h1: all('.bn-editor h1.bn-inline-content').map(read),
+          h2: all('.bn-editor h2.bn-inline-content').map(read),
+          body: all('.bn-editor [data-content-type="paragraph"] .bn-inline-content').map(read),
+          list: all('.bn-editor [data-content-type="bulletListItem"] .bn-inline-content').map(read),
+          quote: all('.bn-editor blockquote').map(read),
+        });
+        async function select(el, length) {
+          window.FloatNotes.focus();
+          el.scrollIntoView({block: 'nearest'});
+          const text = document.createTreeWalker(el, NodeFilter.SHOW_TEXT).nextNode();
+          const range = document.createRange();
+          range.setStart(text, 0);
+          range.setEnd(text, length);
+          window.getSelection().removeAllRanges();
+          window.getSelection().addRange(range);
+          document.dispatchEvent(new Event('selectionchange'));
+          await pause(140);
+        }
+        async function openStyle(toolbar, title) {
+          if (!menu()) await press(() => byLabel(toolbar(), title), '找不到' + title);
+          return waitFor(menu, '找不到段落字样面板');
+        }
+        try {
+          const first = await waitFor(() => all('.bn-editor h1.bn-inline-content')
+            .find(el => el.textContent === '首个样式标题'), '找不到自检标题');
+          await pause(250);
+          const before = snapshot();
+          await select(first, 2);
+          await openStyle(floating, '字体与字号');
+          const autoSlot = !!menu().querySelector('[data-slot="h1"][aria-pressed="true"]');
+          await press(() => menu()?.querySelector('[data-font="kaiti"]'), '找不到楷体');
+          await waitFor(() => nativeVar('h1', 'font').toLowerCase().includes('kaiti'), '标题字体未更新');
+          for (let size = 27; size <= 30; size++) {
+            await openStyle(floating, '字体与字号');
+            await press(() => byLabel(menu(), '增大字号'), '找不到增大字号');
+            await waitFor(() => nativeVar('h1', 'size') === size + 'px', '标题字号未更新');
+          }
+          await openStyle(floating, '字体与字号');
+          await press(() => byLabel(menu(), '样式加粗'), '找不到样式加粗');
+          await waitFor(() => nativeVar('h1', 'weight') === '400', '标题字重未更新');
+          await press(() => byLabel(menu(), '样式蓝'), '找不到样式蓝');
+          await waitFor(() => nativeVar('h1', 'color'), '标题样式字色未更新');
+          await pause(240);
+          const headingEdit = snapshot();
+          await openStyle(floating, '字体与字号');
+          await press(() => byTitle(menu(), '固定顶部格式栏'), '找不到固定顶部格式栏');
+          await waitFor(dock, '原生停靠栏未同步打开');
+
+          const paragraph = all('.bn-editor [data-content-type="paragraph"] .bn-inline-content')[0];
+          await select(paragraph, 0);
+          await openStyle(dock, '字体');
+          const bodySlot = !!menu().querySelector('[data-slot="body"][aria-pressed="true"]');
+          await press(() => menu()?.querySelector('[data-font="songti"]'), '找不到宋体');
+          await waitFor(() => nativeVar('body', 'font').toLowerCase().includes('songti'), '正文字体未更新');
+          for (let size = 15; size >= 14; size--) {
+            await press(() => byLabel(dock(), '减小字号'), '找不到停靠栏减小字号');
+            await waitFor(() => nativeVar('body', 'size') === size + 'px', '正文字号未更新');
+          }
+          await pause(240);
+          const bodyEdit = snapshot();
+          const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+          const headingsOK = headingEdit.h1.length === 2 && headingEdit.h1.every(x =>
+            x.family.toLowerCase().includes('kaiti') && x.size === '30px' &&
+            x.weight === '400' && x.style === 'normal' && x.color === 'rgb(25, 113, 194)');
+          const bodyOK = bodyEdit.body.length >= 2 && bodyEdit.list.length === 1 &&
+            [...bodyEdit.body.slice(0, 2), ...bodyEdit.list].every(x =>
+              x.family.toLowerCase().includes('songti') && x.size === '14px');
+          return JSON.stringify({ before, headingEdit, bodyEdit, autoSlot, bodySlot, headingsOK, bodyOK,
+            untouched: same(before.h2, headingEdit.h2) && same(before.quote, headingEdit.quote) &&
+              same(before.body, headingEdit.body) && same(before.list, headingEdit.list) &&
+              same(headingEdit.h1, bodyEdit.h1) && same(headingEdit.h2, bodyEdit.h2) &&
+              same(headingEdit.quote, bodyEdit.quote) });
+        } catch (error) {
+          return JSON.stringify({ error: String(error), state: snapshot() });
+        }
+        })().then(result => { window.__fnTextStyleProbe = result; });
+        "started"
+        """#
+        editor.evaluate(script) { [weak self] _ in
+            let deadline = Date().addingTimeInterval(12)
+            func poll() {
+                guard let self, !self.finished else { return }
+                editor.evaluate("window.__fnTextStyleProbe || 'null'") { result in
+                    let raw = result as? String ?? "null"
+                    if raw == "null", Date() < deadline {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: poll)
+                        return
+                    }
+                    Self.log("[selftest] 段落字样计算样式 = \(raw)")
+                    let checks = ["autoSlot", "bodySlot", "headingsOK", "bodyOK", "untouched"]
+                    let result = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any]
+                    if !checks.allSatisfy({ result?[$0] as? Bool == true }) {
+                        self.problems.append("分段字样联动检查失败")
+                    }
+                    self.finish(ok: self.problems.isEmpty, reason: self.problems.joined(separator: "; "))
+                }
+            }
+            poll()
+        }
     }
 
     /// C. 图片在编辑器 ↔ md 之间的往返

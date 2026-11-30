@@ -7,13 +7,22 @@ import WebKit
 /// JS → Swift :
 ///   { type: "ready" }
 ///   { type: "change", markdown }
+///   { type: "textStyleChange", slot, style } / { type: "textStyleChange", slot, reset: true }
+///   { type: "textStyleChange", promote: true }
 ///   { type: "upload", id, name, mime, data }   粘贴图片，data 为 base64
 ///   { type: "log", text }
 ///
 /// Swift → JS :
 ///   window.FloatNotes.load(markdown) / .setEditable(b) / .setFontSize(px)
 ///   window.FloatNotes.focus() / .exportNow() / ._uploadResult(id, filename)
+///   window.FloatNotes.setTextStyles({ styles, fonts })
 final class WebEditorView: NSView {
+
+    enum TextStyleChange {
+        case update(TextStyleSlot, TextStyleOverride)
+        case reset(TextStyleSlot)
+        case promote
+    }
 
     private(set) var webView: WKWebView!
     private var schemeHandler: EditorSchemeHandler?
@@ -22,7 +31,7 @@ final class WebEditorView: NSView {
     var onReady: (() -> Void)?
     var onChange: ((String) -> Void)?
     var onLog: ((String) -> Void)?
-    var onTypographyChange: ((String?, Double?, Bool) -> Void)?
+    var onTextStyleChange: ((TextStyleChange) -> Void)?
     var onFormatBarRequest: ((Bool) -> Void)?
 
     private var isReady = false
@@ -184,22 +193,15 @@ final class WebEditorView: NSView {
 
     private static let fontOptions = FontCatalog.all.map { ["id": $0.key, "label": $0.label, "css": $0.css] }
 
-    func setNoteTypography(family: String, cssFamily: String, size: Double,
-                           inheritsFamily: Bool, inheritsSize: Bool) {
-        guard isReady else { return }
-        let settings: [String: Any] = [
-            "family": family, "size": size, "inheritsFamily": inheritsFamily,
-            "inheritsSize": inheritsSize, "fonts": Self.fontOptions
-        ]
-        guard let data = try? JSONSerialization.data(withJSONObject: settings),
+    func setTextStyles(_ styles: [String: ResolvedTextStyle]) {
+        struct Payload: Encodable {
+            let styles: [String: ResolvedTextStyle]
+            let fonts: [[String: String]]
+        }
+        guard isReady,
+              let data = try? JSONEncoder().encode(Payload(styles: styles, fonts: Self.fontOptions)),
               let json = String(data: data, encoding: .utf8) else { return }
-        evaluate("""
-        void (() => {
-            window.FloatNotes.setFontFamily(\(Self.jsString(cssFamily)));
-            window.FloatNotes.setFontSize(\(size));
-            window.FloatNotes.setNoteTypography(\(json));
-        })();
-        """)
+        evaluate("void window.FloatNotes.setTextStyles(\(json));")
     }
 
     func setFontSize(_ size: Double) {
@@ -330,10 +332,19 @@ extension WebEditorView: WKScriptMessageHandler {
         case "change":
             if acceptsChanges { onChange?(body["markdown"] as? String ?? "") }
 
-        case "typographyChange":
-            if acceptsChanges, closeSnapshot == nil {
-                onTypographyChange?(body["family"] as? String, body["size"] as? Double,
-                                    body["reset"] as? Bool == true)
+        case "textStyleChange":
+            // 和正文变更一样，关窗快照返回前仍接收已在 WebKit 发出的消息。
+            guard acceptsChanges else { return }
+            if body["promote"] as? Bool == true {
+                onTextStyleChange?(.promote)
+            } else if let rawSlot = body["slot"] as? String, let slot = TextStyleSlot(rawValue: rawSlot) {
+                if body["reset"] as? Bool == true {
+                    onTextStyleChange?(.reset(slot))
+                } else if let properties = body["style"] as? [String: Any],
+                          let data = try? JSONSerialization.data(withJSONObject: properties),
+                          let style = try? JSONDecoder().decode(TextStyleOverride.self, from: data) {
+                    onTextStyleChange?(.update(slot, style))
+                }
             }
 
         case "setFormatBar":

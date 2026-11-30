@@ -60,13 +60,63 @@
         background-color: var(--bn-colors-editor-background);
       }
 
-      /* ★ 必须覆盖 BlockNote 自己的 .bn-default-styles ——
-         它把 font-family 和 font-size 都写死在那里，
-         只改 .bn-editor 会被它盖掉（字体和字号都失效）。 */
-      .bn-default-styles,
-      .bn-editor {
-        font-family: var(--fn-font-family) !important;
-        font-size: var(--fn-font-size) !important;
+      /* 在块层应用字样。行内 strong、em 和颜色标记照常继承或覆盖。 */
+      .bn-editor .bn-block-content:is([data-content-type="paragraph"],
+        [data-content-type="bulletListItem"], [data-content-type="numberedListItem"],
+        [data-content-type="checkListItem"]) {
+        --fn-block-font: var(--fn-style-body-font, var(--fn-font-family));
+        --fn-block-size: var(--fn-style-body-size, var(--fn-font-size));
+        --fn-block-weight: var(--fn-style-body-weight, 400);
+        --fn-block-italic: var(--fn-style-body-italic, normal);
+        --fn-block-color: var(--fn-style-body-color, inherit);
+      }
+      .bn-editor .bn-block-content:is([data-content-type="heading"]:not([data-level]),
+        [data-content-type="heading"][data-level="1"]) {
+        --fn-block-font: var(--fn-style-h1-font, var(--fn-font-family));
+        --fn-block-size: var(--fn-style-h1-size, 26px);
+        --fn-block-weight: var(--fn-style-h1-weight, 700);
+        --fn-block-italic: var(--fn-style-h1-italic, normal);
+        --fn-block-color: var(--fn-style-h1-color, inherit);
+      }
+      .bn-editor .bn-block-content[data-content-type="heading"][data-level="2"] {
+        --fn-block-font: var(--fn-style-h2-font, var(--fn-font-family));
+        --fn-block-size: var(--fn-style-h2-size, 21px);
+        --fn-block-weight: var(--fn-style-h2-weight, 700);
+        --fn-block-italic: var(--fn-style-h2-italic, normal);
+        --fn-block-color: var(--fn-style-h2-color, inherit);
+      }
+      .bn-editor .bn-block-content[data-content-type="heading"][data-level="3"] {
+        --fn-block-font: var(--fn-style-h3-font, var(--fn-font-family));
+        --fn-block-size: var(--fn-style-h3-size, 18px);
+        --fn-block-weight: var(--fn-style-h3-weight, 700);
+        --fn-block-italic: var(--fn-style-h3-italic, normal);
+        --fn-block-color: var(--fn-style-h3-color, inherit);
+      }
+      .bn-editor .bn-block-content:is([data-content-type="paragraph"],
+        [data-content-type="bulletListItem"], [data-content-type="numberedListItem"],
+        [data-content-type="checkListItem"], [data-content-type="heading"]:not([data-level]),
+        [data-content-type="heading"]:is([data-level="1"], [data-level="2"], [data-level="3"])) {
+        /* BlockNote 在标题和切换动画中给块层设了高优先级的字号与粗体。 */
+        --level: var(--fn-block-size);
+        font-family: var(--fn-block-font);
+        font-size: var(--fn-block-size) !important;
+        font-weight: var(--fn-block-weight) !important;
+        font-style: var(--fn-block-italic);
+        color: var(--fn-block-color);
+      }
+      .bn-editor .bn-block-content[data-content-type="heading"] :is(h1, h2, h3).bn-inline-content {
+        font-family: inherit;
+        font-size: inherit;
+        font-weight: inherit;
+        font-style: inherit;
+      }
+      .bn-editor .bn-block-content[data-content-type="quote"] blockquote {
+        font-family: var(--fn-style-quote-font, var(--fn-font-family));
+        font-size: var(--fn-style-quote-size, 16px);
+        font-weight: var(--fn-style-quote-weight, 400);
+        font-style: var(--fn-style-quote-italic, normal);
+        color: var(--fn-style-quote-color, #7d797a);
+        border-left-color: currentColor;
       }
 
       /* 代码保持等宽，不受正文字体影响 */
@@ -347,7 +397,7 @@
         outline-offset: 1px;
       }
 
-      .fn-format-typography { width: 210px; padding: 6px; }
+      .fn-format-typography { width: 240px; padding: 7px; }
       .fn-format-size-row { padding: 0 3px 4px 6px; }
       .fn-format-stepper {
         display: flex;
@@ -369,7 +419,7 @@
         white-space: nowrap;
       }
       .fn-format-typography .fn-format-options {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
+        grid-template-columns: repeat(3, minmax(0, 1fr));
         gap: 2px;
       }
       .fn-format-popover-footer {
@@ -389,6 +439,75 @@
       .fn-format-popover-footer .fn-format-option:last-child:nth-child(2) {
         color: var(--fn-format-active-text);
       }
+      .fn-style-slots {
+        display: grid;
+        grid-template-columns: 1.2fr repeat(3, 1fr) 1.2fr;
+        gap: 2px;
+        padding: 2px;
+        border-radius: 8px;
+        background: var(--fn-format-hover);
+      }
+      .fn-style-slot { padding-inline: 3px; font-weight: 650; }
+      .fn-style-scope {
+        min-height: 16px;
+        margin: 4px 1px;
+        padding-inline: 3px;
+        color: var(--fn-format-muted);
+        font-size: 11px;
+        line-height: 16px;
+      }
+      .fn-style-controls {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        padding: 0 3px;
+      }
+      .fn-style-marks {
+        display: flex;
+        align-items: center;
+        gap: 2px;
+      }
+      .fn-style-controls .fn-format-size-row {
+        flex: 1;
+        justify-content: space-between;
+        padding: 0;
+      }
+      .fn-style-colors {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 3px;
+        min-height: 30px;
+        padding: 0 3px;
+      }
+      .fn-style-colors .fn-format-swatches {
+        gap: 5px;
+        padding: 0 2px;
+        flex-wrap: nowrap;
+      }
+      .fn-style-colors .fn-format-swatch {
+        width: 16px;
+        height: 16px;
+        border-radius: 4px;
+      }
+      .fn-style-default { padding-inline: 4px; }
+      .fn-text-style-panel .fn-format-options .fn-format-option {
+        height: 25px;
+        padding-inline: 4px;
+        gap: 1px;
+        font-size: 11px;
+      }
+      .fn-style-actions { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+      .fn-style-actions .fn-format-option {
+        height: 25px;
+        padding-inline: 4px;
+        font-size: 11px;
+      }
+      .fn-style-actions .fn-format-option:nth-child(2) { color: var(--fn-format-active-text); }
+      .fn-style-actions .fn-format-option:nth-child(3) {
+        grid-column: 1 / -1;
+        color: var(--fn-format-muted);
+      }
 
       @media (min-width: 341px) and (max-width: 420px) {
         .fn-dock .fn-format-row {
@@ -396,10 +515,10 @@
           grid-template-columns: max-content 1px minmax(0, max-content);
           column-gap: 7px;
         }
-        .fn-dock [data-group="typography"] { grid-area: 1 / 1; }
-        .fn-dock [data-after="typography"] { grid-area: 1 / 2; }
-        .fn-dock [data-group="paragraph"] { grid-area: 1 / 3; }
-        .fn-dock [data-after="paragraph"] { display: none; }
+        .fn-dock [data-group="paragraph"] { grid-area: 1 / 1; }
+        .fn-dock [data-after="paragraph"] { grid-area: 1 / 2; }
+        .fn-dock [data-group="typography"] { grid-area: 1 / 3; }
+        .fn-dock [data-after="typography"] { display: none; }
         .fn-dock [data-group="marks"] { grid-area: 2 / 1; }
         .fn-dock [data-after="marks"] { grid-area: 2 / 2; }
         .fn-dock [data-group="colors"] { grid-area: 2 / 3; }

@@ -13,8 +13,16 @@ final class SettingsModel: ObservableObject {
     @Published var launchBehavior: String   { didSet { Settings.shared.launchBehavior = launchBehavior } }
     @Published var collapseOnLaunch: Bool    { didSet { Settings.shared.collapseOnLaunch = collapseOnLaunch } }
     @Published var launchAtLogin: Bool       { didSet { Settings.shared.launchAtLogin = launchAtLogin } }
-    @Published var noteFontSize: Double      { didSet { Settings.shared.noteFontSize = noteFontSize } }
-    @Published var noteFontFamily: String    { didSet { Settings.shared.noteFontFamily = noteFontFamily } }
+    @Published var noteFontSize: Double {
+        didSet {
+            if Settings.shared.noteFontSize != noteFontSize { Settings.shared.noteFontSize = noteFontSize }
+        }
+    }
+    @Published var noteFontFamily: String {
+        didSet {
+            if Settings.shared.noteFontFamily != noteFontFamily { Settings.shared.noteFontFamily = noteFontFamily }
+        }
+    }
     @Published var captureMode: String       { didSet { Settings.shared.captureMode = captureMode } }
     @Published var showInDock: Bool          { didSet { Settings.shared.showInDock = showInDock } }
     @Published var noteBackground: String    { didSet { Settings.shared.noteBackground = noteBackground } }
@@ -39,6 +47,12 @@ final class SettingsModel: ObservableObject {
     func refreshLoginStatus() {
         launchAtLoginNote = LaunchAtLogin.statusDescription
         launchAtLogin = Settings.shared.launchAtLogin
+    }
+
+    func refreshDefaultTypography() {
+        let settings = Settings.shared
+        if noteFontSize != settings.noteFontSize { noteFontSize = settings.noteFontSize }
+        if noteFontFamily != settings.noteFontFamily { noteFontFamily = settings.noteFontFamily }
     }
 }
 
@@ -113,7 +127,7 @@ struct SettingsView: View {
             Section {
                 HStack {
                     Text("默认正文字号")
-                    Slider(value: $model.noteFontSize, in: 12...26, step: 1)
+                    Slider(value: $model.noteFontSize, in: TextStyleSlot.body.sizeRange, step: 1)
                     Text("\(Int(model.noteFontSize)) pt")
                         .monospacedDigit().frame(width: 44, alignment: .trailing)
                 }
@@ -202,6 +216,9 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: 520, height: 860)
         .onAppear { model.refreshLoginStatus() }
+        .onReceive(NotificationCenter.default.publisher(for: Settings.didChange)) { _ in
+            model.refreshDefaultTypography()
+        }
     }
 
     @ViewBuilder

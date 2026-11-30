@@ -76,7 +76,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
             let currentID = panel.noteID
             let markdown = (currentID == id ? prefill : nil) ?? store.load(currentID)
             editor.load(markdown: NoteStore.toEditorForm(markdown))
-            self.applyTypography(to: editor, for: currentID)
+            editor.setTextStyles(Settings.shared.textStyles(for: currentID))
             self.applyAppearance(to: panel, editor: editor)
             NotificationCenter.default.post(name: .floatNotesEditorReady, object: nil)
         }
@@ -84,16 +84,17 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
             guard let panel, self?.panels[panel.noteID] === panel else { return }
             store.scheduleSave(panel.noteID, markdown: markdown)
         }
-        editor.onTypographyChange = { [weak self, weak panel] family, size, reset in
+        editor.onTextStyleChange = { [weak self, weak panel] change in
             guard let panel, self?.panels[panel.noteID] === panel else { return }
             let currentID = panel.noteID
             let settings = Settings.shared
-            if reset {
-                settings.resetTypography(for: currentID)
-            } else if let family {
-                settings.setFontFamily(family == "global" ? nil : family, for: currentID)
-            } else if let size {
-                settings.setFontSize(size, for: currentID)
+            switch change {
+            case .update(let slot, let style):
+                settings.changeTextStyle(for: currentID, slot: slot, using: style)
+            case .reset(let slot):
+                settings.resetTextStyle(for: currentID, slot: slot)
+            case .promote:
+                settings.promoteTextStyles(for: currentID)
             }
         }
         editor.onFormatBarRequest = { [weak panel] open in
@@ -338,7 +339,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         let id = panel.noteID
         NoteStore.shared.saveFrame(panel.frameForPersistence, for: id)
         panel.editorView?.onChange = nil
-        panel.editorView?.onTypographyChange = nil
+        panel.editorView?.onTextStyleChange = nil
         panel.editorView?.onFormatBarRequest = nil
         if keyNoteID == id { keyNoteID = nil }
         panels.removeValue(forKey: id)
@@ -381,20 +382,11 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         let family = Settings.shared.noteFontFamily
         for panel in panels.values {
             if panel.isPinnedOnTop { panel.applyFloating(level: lvl) }
-            if let editor = panel.editorView { applyTypography(to: editor, for: panel.noteID) }
+            panel.editorView?.setTextStyles(Settings.shared.textStyles(for: panel.noteID))
             applyAppearance(to: panel, editor: panel.editorView)
         }
         onLog?("[settings] 已应用：层级=\(lvl.rawValue) 字号=\(Int(fs))pt "
                + "字体=\(FontCatalog.label(for: family))")
-    }
-
-    private func applyTypography(to editor: WebEditorView, for id: String) {
-        let settings = Settings.shared
-        let family = settings.fontFamily(for: id)
-        editor.setNoteTypography(family: family, cssFamily: FontCatalog.css(for: family),
-                                 size: settings.fontSize(for: id),
-                                 inheritsFamily: settings.ownFontFamily(for: id) == nil,
-                                 inheritsSize: settings.ownFontSize(for: id) == nil)
     }
 
     private func applyAppearance(to panel: NotePanel, editor: WebEditorView?) {

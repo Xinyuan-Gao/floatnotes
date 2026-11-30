@@ -1,6 +1,80 @@
 import AppKit
 import ServiceManagement
 
+enum TextStyleSlot: String, CaseIterable {
+    case body, h1, h2, h3, quote
+
+    var sizeRange: ClosedRange<Double> {
+        switch self {
+        case .body, .quote: return 12...28
+        case .h1: return 16...48
+        case .h2: return 14...40
+        case .h3: return 13...32
+        }
+    }
+
+    var sizeScale: Double {
+        switch self {
+        case .body, .quote: return 1
+        case .h1: return 1.625
+        case .h2: return 1.3125
+        case .h3: return 1.125
+        }
+    }
+
+    var defaultBold: Bool { self == .h1 || self == .h2 || self == .h3 }
+
+    func boundedSize(_ size: Double) -> Double { min(max(size, sizeRange.lowerBound), sizeRange.upperBound) }
+
+    func defaultSize(from baseSize: Double) -> Double {
+        boundedSize(sizeScale == 1 ? baseSize : (baseSize * sizeScale).rounded())
+    }
+}
+
+struct TextStyleOverride: Codable, Equatable {
+    var family: String?
+    var size: Double?
+    var bold: Bool?
+    var italic: Bool?
+    var color: String?
+
+    private static let families = Set(FontCatalog.all.map(\.key))
+    private static let colors: Set<String> = ["default", "red", "orange", "yellow", "green", "blue",
+                                              "purple", "pink", "gray"]
+
+    static func validFamily(_ family: String?) -> String? {
+        family.flatMap { families.contains($0) ? $0 : nil }
+    }
+
+    var isEmpty: Bool { self == TextStyleOverride() }
+
+    mutating func apply(_ change: TextStyleOverride, slot: TextStyleSlot) {
+        if change.family == "global" {
+            family = nil
+        } else if let family = Self.validFamily(change.family) {
+            self.family = family
+        }
+        if let size = change.size, size.isFinite { self.size = slot.boundedSize(size) }
+        if let bold = change.bold { self.bold = bold }
+        if let italic = change.italic { self.italic = italic }
+        if let color = change.color, Self.colors.contains(color) { self.color = color }
+    }
+}
+
+struct ResolvedTextStyle: Encodable {
+    let family: String
+    let cssFamily: String
+    let size: Double
+    let bold: Bool
+    let italic: Bool
+    let color: String
+    let inheritsFamily: Bool
+    let inheritsSize: Bool
+    let own: Bool
+    let minSize: Double
+    let maxSize: Double
+}
+
 /// 全局设置。用 UserDefaults 持久化，变更时发通知让各窗口实时响应。
 final class Settings {
 
@@ -85,56 +159,129 @@ final class Settings {
     /// 开机自启是否可用（未正式签名/未放到 Applications 时会失败）
     var launchAtLoginAvailable: Bool { LaunchAtLogin.isAvailable }
 
-    // MARK: - 编辑器
+    // MARK: - 段落字样
 
     var noteFontSize: Double {
-        get { d.double(forKey: "noteFontSize") }
-        set { d.set(newValue, forKey: "noteFontSize"); notify() }
+        get { baseFontSize(globalTextStyles) }
+        set {
+            guard newValue.isFinite else { return }
+            let size = TextStyleSlot.body.boundedSize(newValue)
+            var styles = globalTextStyles
+            styles[TextStyleSlot.body.rawValue, default: .init()].size = size
+            writeTextStyles(styles, key: "globalTextStyles")
+            d.set(size, forKey: "noteFontSize")
+            notify()
+        }
     }
 
-    /// 正文字体（FontCatalog 的 key）
     var noteFontFamily: String {
-        get { d.string(forKey: "noteFontFamily") ?? "system" }
-        set { d.set(newValue, forKey: "noteFontFamily"); notify() }
+        get { baseFontFamily(globalTextStyles) }
+        set {
+            guard let family = TextStyleOverride.validFamily(newValue) else { return }
+            var styles = globalTextStyles
+            styles[TextStyleSlot.body.rawValue, default: .init()].family = family
+            writeTextStyles(styles, key: "globalTextStyles")
+            d.set(family, forKey: "noteFontFamily")
+            notify()
+        }
     }
 
-    func ownFontFamily(for id: String) -> String? {
-        d.string(forKey: "fontFamily.\(id)")
+    private var globalTextStyles: [String: TextStyleOverride] {
+        readTextStyles(key: "globalTextStyles")
     }
 
-    func fontFamily(for id: String) -> String {
-        ownFontFamily(for: id) ?? noteFontFamily
+    private func baseFontFamily(_ styles: [String: TextStyleOverride]) -> String {
+        styles[TextStyleSlot.body.rawValue]?.family
+            ?? TextStyleOverride.validFamily(d.string(forKey: "noteFontFamily"))
+            ?? "system"
     }
 
-    func setFontFamily(_ family: String?, for id: String) {
-        if let family, !FontCatalog.all.contains(where: { $0.key == family }) { return }
-        d.set(family, forKey: "fontFamily.\(id)")
+    private func baseFontSize(_ styles: [String: TextStyleOverride]) -> Double {
+        let size = styles[TextStyleSlot.body.rawValue]?.size ?? d.double(forKey: "noteFontSize")
+        return TextStyleSlot.body.boundedSize(size.isFinite ? size : 16)
+    }
+
+    private func readTextStyles(key: String) -> [String: TextStyleOverride] {
+        guard let data = d.data(forKey: key) ?? d.string(forKey: key)?.data(using: .utf8),
+              let values = try? JSONDecoder().decode([String: TextStyleOverride].self, from: data)
+        else { return [:] }
+        var styles: [String: TextStyleOverride] = [:]
+        for slot in TextStyleSlot.allCases {
+            guard let change = values[slot.rawValue] else { continue }
+            var style = TextStyleOverride()
+            style.apply(change, slot: slot)
+            if !style.isEmpty { styles[slot.rawValue] = style }
+        }
+        return styles
+    }
+
+    private func writeTextStyles(_ styles: [String: TextStyleOverride], key: String) {
+        if let data = try? JSONEncoder().encode(styles) { d.set(data, forKey: key) }
+    }
+
+    private func noteTextStyleOverrides(for id: String) -> [String: TextStyleOverride] {
+        let key = "textStyles.\(id)"
+        if d.object(forKey: key) != nil { return readTextStyles(key: key) }
+        var body = TextStyleOverride()
+        body.apply(.init(family: d.string(forKey: "fontFamily.\(id)"),
+                         size: d.object(forKey: "fontSize.\(id)") as? Double), slot: .body)
+        return body.isEmpty ? [:] : [TextStyleSlot.body.rawValue: body]
+    }
+
+    func textStyles(for id: String) -> [String: ResolvedTextStyle] {
+        let local = noteTextStyleOverrides(for: id)
+        let global = globalTextStyles
+        let baseFamily = baseFontFamily(global)
+        let baseSize = baseFontSize(global)
+        return Dictionary(uniqueKeysWithValues: TextStyleSlot.allCases.map { slot in
+            let own = local[slot.rawValue]
+            let fallback = global[slot.rawValue]
+            let family = own?.family ?? fallback?.family ?? baseFamily
+            let size = own?.size ?? fallback?.size ?? slot.defaultSize(from: baseSize)
+            return (slot.rawValue, ResolvedTextStyle(
+                family: family, cssFamily: FontCatalog.css(for: family), size: size,
+                bold: own?.bold ?? fallback?.bold ?? slot.defaultBold,
+                italic: own?.italic ?? fallback?.italic ?? false,
+                color: own?.color ?? fallback?.color ?? "default",
+                inheritsFamily: own?.family == nil, inheritsSize: own?.size == nil, own: own != nil,
+                minSize: slot.sizeRange.lowerBound, maxSize: slot.sizeRange.upperBound
+            ))
+        })
+    }
+
+    func changeTextStyle(for id: String, slot: TextStyleSlot, using change: TextStyleOverride) {
+        var styles = noteTextStyleOverrides(for: id)
+        var style = styles[slot.rawValue, default: .init()]
+        style.apply(change, slot: slot)
+        styles[slot.rawValue] = style.isEmpty ? nil : style
+        writeTextStyles(styles, key: "textStyles.\(id)")
         notify()
     }
 
-    func ownFontSize(for id: String) -> Double? {
-        d.object(forKey: "fontSize.\(id)") as? Double
-    }
-
-    func fontSize(for id: String) -> Double {
-        ownFontSize(for: id) ?? noteFontSize
-    }
-
-    func setFontSize(_ size: Double?, for id: String) {
-        if let size, !size.isFinite { return }
-        d.set(size.map { min(max($0, 12), 26) }, forKey: "fontSize.\(id)")
+    func resetTextStyle(for id: String, slot: TextStyleSlot) {
+        var styles = noteTextStyleOverrides(for: id)
+        styles.removeValue(forKey: slot.rawValue)
+        // 保留空 JSON，避免移除最后一个覆盖时重新套用旧版正文字样。
+        writeTextStyles(styles, key: "textStyles.\(id)")
         notify()
     }
 
-    func resetTypography(for id: String) {
-        d.removeObject(forKey: "fontFamily.\(id)")
-        d.removeObject(forKey: "fontSize.\(id)")
+    func promoteTextStyles(for id: String) {
+        let local = noteTextStyleOverrides(for: id)
+        var global = globalTextStyles
+        for slot in TextStyleSlot.allCases {
+            guard let style = local[slot.rawValue] else { continue }
+            global[slot.rawValue, default: .init()].apply(style, slot: slot)
+        }
+        writeTextStyles(global, key: "globalTextStyles")
+        d.set(baseFontFamily(global), forKey: "noteFontFamily")
+        d.set(baseFontSize(global), forKey: "noteFontSize")
         notify()
     }
 
     /// 改名时把原笔记的单篇外观带到新文件名。
     func migrateNoteAppearance(from oldID: String, to newID: String) {
-        for prefix in ["fontFamily", "fontSize", "bg", "theme", "opacity"] {
+        for prefix in ["textStyles", "fontFamily", "fontSize", "bg", "theme", "opacity"] {
             let oldKey = "\(prefix).\(oldID)"
             d.set(d.object(forKey: oldKey), forKey: "\(prefix).\(newID)")
             d.removeObject(forKey: oldKey)

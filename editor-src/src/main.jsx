@@ -316,6 +316,50 @@ const BLOCK_KINDS = [
   ["codeBlock", "代码块"],
 ];
 
+const TEXT_STYLE_SLOTS = {
+  body: { label: "正文", short: "正文", size: 16, min: 12, max: 28 },
+  h1: { label: "标题 1", short: "H1", size: 26, min: 16, max: 48 },
+  h2: { label: "标题 2", short: "H2", size: 21, min: 14, max: 40 },
+  h3: { label: "标题 3", short: "H3", size: 18, min: 13, max: 32 },
+  quote: { label: "引用", short: "引用", size: 16, min: 12, max: 28 },
+};
+const DEFAULT_FONT_CSS = '-apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+const DEFAULT_TEXT_STYLES = {
+  styles: Object.fromEntries(Object.entries(TEXT_STYLE_SLOTS).map(([slot, { size }]) => [slot, {
+    family: "system", cssFamily: DEFAULT_FONT_CSS, size,
+    bold: slot.startsWith("h"), italic: false, color: "default",
+    inheritsFamily: true, inheritsSize: true, own: false,
+  }])),
+  fonts: [],
+};
+
+function styleSlotForBlock(block) {
+  if (!block) return "body";
+  if (block.type === "heading") {
+    const slot = `h${block.props.level || 1}`;
+    return Object.hasOwn(TEXT_STYLE_SLOTS, slot) ? slot : null;
+  }
+  if (block.type === "quote") return "quote";
+  return ["paragraph", "bulletListItem", "numberedListItem", "checkListItem"].includes(block.type)
+    ? "body" : null;
+}
+
+function writeTextStyleCSS(styles) {
+  const root = document.documentElement.style;
+  for (const [slot, appearance] of Object.entries(styles)) {
+    const prefix = `--fn-style-${slot}-`;
+    root.setProperty(prefix + "font", appearance.cssFamily);
+    root.setProperty(prefix + "size", `${appearance.size}px`);
+    root.setProperty(prefix + "weight", appearance.bold ? "700" : "400");
+    root.setProperty(prefix + "italic", appearance.italic ? "italic" : "normal");
+    if (COLOR_HEX[appearance.color]) {
+      root.setProperty(prefix + "color", COLOR_HEX[appearance.color]);
+    } else {
+      root.removeProperty(prefix + "color");
+    }
+  }
+}
+
 // 代码块语言。markdown 的 ```json 围栏本来就带语言，是原生支持的。
 const CODE_LANGS = ["text", "json", "markdown", "javascript", "typescript",
                     "python", "bash", "sql", "yaml", "xml", "css", "go", "rust", "java"];
@@ -326,6 +370,14 @@ function getCursorBlock(editor) {
   } catch {
     return null;
   }
+}
+
+function getFormattingContext(editor) {
+  const blocks = editor.getSelection()?.blocks;
+  return {
+    block: blocks?.[0] ?? getCursorBlock(editor),
+    singleBlock: !blocks || blocks.length <= 1,
+  };
 }
 
 function blockMatches(block, kind, props) {
@@ -364,19 +416,21 @@ function FormatPopover({ kind, anchor, dark, toolbarPosition, popoverRef, childr
   const [position, setPosition] = useState(null);
 
   useLayoutEffect(() => {
+    const dock = anchor.closest(".fn-dock");
     const reposition = () => {
       if (!popoverRef.current || !anchor.isConnected) return;
       const trigger = anchor.getBoundingClientRect();
+      const edge = dock?.getBoundingClientRect() ?? trigger;
       const surface = popoverRef.current;
       const { width } = surface.getBoundingClientRect();
       const height = surface.scrollHeight + surface.offsetHeight - surface.clientHeight;
-      const above = trigger.top - FORMAT_GAP - FORMAT_GUTTER;
-      const below = window.innerHeight - trigger.bottom - FORMAT_GAP - FORMAT_GUTTER;
+      const above = edge.top - FORMAT_GAP - FORMAT_GUTTER;
+      const below = window.innerHeight - edge.bottom - FORMAT_GAP - FORMAT_GUTTER;
       const opensBelow = below >= height || below >= above;
       const maxHeight = Math.max(0, opensBelow ? below : above);
       const top = opensBelow
-        ? trigger.bottom + FORMAT_GAP
-        : trigger.top - FORMAT_GAP - Math.min(height, maxHeight);
+        ? edge.bottom + FORMAT_GAP
+        : edge.top - FORMAT_GAP - Math.min(height, maxHeight);
       setPosition({
         maxHeight,
         top,
@@ -385,11 +439,17 @@ function FormatPopover({ kind, anchor, dark, toolbarPosition, popoverRef, childr
     };
     reposition();
     window.addEventListener("resize", reposition);
-    return () => window.removeEventListener("resize", reposition);
+    const observer = dock && typeof ResizeObserver !== "undefined" ? new ResizeObserver(reposition) : null;
+    if (observer) observer.observe(dock);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", reposition);
+    };
   }, [anchor, popoverRef, toolbarPosition]);
 
   const isColor = kind === "textColor" || kind === "backgroundColor";
-  const variant = isColor ? " fn-format-palette" : kind === "typography" ? " fn-format-typography" : "";
+  const variant = isColor ? " fn-format-palette"
+    : kind === "typography" ? " fn-format-typography fn-text-style-panel" : "";
   const label = {
     textColor: "字色选项", backgroundColor: "高亮选项", block: "段落字样选项",
     language: "代码语言选项", typography: "字体与字号",
@@ -406,27 +466,26 @@ function FormatPopover({ kind, anchor, dark, toolbarPosition, popoverRef, childr
   );
 }
 
-function FormatOption({ label, selected, css, onClick }) {
+function FormatOption({ label, selected, css, fontId, onClick }) {
   return (
-    <button type="button" className="fn-format-option" aria-pressed={selected} onClick={onClick}>
+    <button type="button" className="fn-format-option" data-font={fontId} aria-pressed={selected} onClick={onClick}>
       <span style={css ? { fontFamily: css } : undefined}>{label}</span>
       <span className="fn-format-option-check" aria-hidden="true">{selected ? "✓" : ""}</span>
     </button>
   );
 }
 
-function FontSizeStepper({ size, inheritsSize, editable, onChange }) {
-  const change = (delta) => {
-    const next = clamp(Math.round(size) + delta, 12, 26);
-    if (next !== size) onChange({ size: next });
-  };
+function FontSizeStepper({ slot, appearance, editable, onChange }) {
+  const { size, inheritsSize } = appearance;
+  const min = appearance.minSize ?? TEXT_STYLE_SLOTS[slot].min;
+  const max = appearance.maxSize ?? TEXT_STYLE_SLOTS[slot].max;
   return (
     <div className="fn-format-stepper">
       <button type="button" className="fn-format-button" aria-label="减小字号" title="减小字号"
-              disabled={!editable || size <= 12} onClick={() => change(-1)}>−</button>
-      <output className="fn-format-size" title={inheritsSize ? "字号跟随全局" : "当前笔记字号"}>{size}pt</output>
+              disabled={!editable || size <= min} onClick={() => onChange({ step: -1 })}>−</button>
+      <output className="fn-format-size" title={inheritsSize ? "继承默认字号" : "当前样式字号"}>{size}pt</output>
       <button type="button" className="fn-format-button" aria-label="增大字号" title="增大字号"
-              disabled={!editable || size >= 26} onClick={() => change(1)}>+</button>
+              disabled={!editable || size >= max} onClick={() => onChange({ step: 1 })}>+</button>
     </div>
   );
 }
@@ -459,9 +518,81 @@ function FormatPalette({ kind, active, onSelect }) {
   );
 }
 
-function FormatToolbar({ editor, dark, typography, onTypographyChange, selection, onPin }) {
+function TextStylePanel({ slot, showCodeHint, textStyles, editable, onSelectSlot, onChange, onReset, onPromote, onPin }) {
+  const [promoted, setPromoted] = useState(false);
+  const appearance = textStyles.styles[slot];
+  const { label } = TEXT_STYLE_SLOTS[slot];
+
+  return (
+    <>
+      <div className="fn-style-slots" role="group" aria-label="段落样式">
+        {Object.entries(TEXT_STYLE_SLOTS).map(([id, item]) => (
+          <button key={id} type="button" className="fn-style-slot fn-format-button" data-slot={id}
+                  aria-label={item.label} aria-pressed={slot === id} onClick={() => {
+                    setPromoted(false);
+                    onSelectSlot(id);
+                  }}>
+            {item.short}
+          </button>
+        ))}
+      </div>
+      <div className="fn-style-scope" role="status">
+        {promoted ? "已设为全部笔记默认"
+          : showCodeHint ? "代码块保持等宽字体" : `同步修改本篇全部「${label}」`}
+      </div>
+      <div className="fn-style-controls">
+        <div className="fn-format-size-row">
+          <span>字号</span>
+          <FontSizeStepper slot={slot} appearance={appearance} editable={editable} onChange={onChange} />
+        </div>
+        <div className="fn-style-marks" role="group" aria-label="样式字形">
+          <button type="button" className="fn-format-button fn-format-mark" data-style="bold"
+                  aria-label="样式加粗" title="样式加粗" aria-pressed={appearance.bold}
+                  disabled={!editable} onClick={() => onChange({ bold: !appearance.bold })}>B</button>
+          <button type="button" className="fn-format-button fn-format-mark" data-style="italic"
+                  aria-label="样式斜体" title="样式斜体" aria-pressed={appearance.italic}
+                  disabled={!editable} onClick={() => onChange({ italic: !appearance.italic })}>I</button>
+        </div>
+      </div>
+      <div className="fn-style-colors" role="group" aria-label="样式字色">
+        <button type="button" className="fn-style-default fn-format-button" aria-label="样式字色默认"
+                title="样式字色默认" aria-pressed={appearance.color === "default"}
+                disabled={!editable} onClick={() => onChange({ color: "default" })}>默认</button>
+        <div className="fn-format-swatches">
+          {TEXT_COLORS.map(([name, nameLabel]) => (
+            <button key={name} type="button" className="fn-format-swatch"
+                    aria-label={`样式${nameLabel}`} title={`样式${nameLabel}`}
+                    aria-pressed={appearance.color === name} style={{ "--swatch": COLOR_HEX[name] }}
+                    disabled={!editable} onClick={() => onChange({ color: name })} />
+          ))}
+        </div>
+      </div>
+      <div className="fn-format-options">
+        <FormatOption label="跟随全局" fontId="global" selected={appearance.inheritsFamily}
+                      onClick={() => onChange({ family: "global" })} />
+        {textStyles.fonts.map(({ id, label, css }) => (
+          <FormatOption key={id} label={label} fontId={id} css={css}
+                        selected={!appearance.inheritsFamily && appearance.family === id}
+                        onClick={() => onChange({ family: id })} />
+        ))}
+      </div>
+      <div className="fn-style-actions fn-format-popover-footer">
+        <button type="button" className="fn-format-option" disabled={!editable} onClick={onReset}>
+          还原「{label}」默认
+        </button>
+        <button type="button" className="fn-format-option" disabled={!editable} onClick={() => {
+          onPromote();
+          setPromoted(true);
+        }}>设为全部笔记默认</button>
+        {onPin && <button type="button" className="fn-format-option" onClick={onPin}>固定顶部格式栏</button>}
+      </div>
+    </>
+  );
+}
+
+function FormatToolbar({ editor, dark, textStyles, onTextStyleChange, selection, onPin }) {
   const floating = Boolean(selection);
-  const [context, setContext] = useState({ block: null, active: {}, editable: editor.isEditable });
+  const [context, setContext] = useState({ block: null, singleBlock: true, active: {}, editable: editor.isEditable });
   const [menu, setMenu] = useState(null);
   const toolbarRef = useRef(null);
   const popoverRef = useRef(null);
@@ -470,7 +601,7 @@ function FormatToolbar({ editor, dark, typography, onTypographyChange, selection
 
   const update = useCallback(() => {
     setContext({
-      block: getCursorBlock(editor),
+      ...getFormattingContext(editor),
       active: editor.getActiveStyles(),
       editable: editor.isEditable,
     });
@@ -514,12 +645,15 @@ function FormatToolbar({ editor, dark, typography, onTypographyChange, selection
   }, [menuOpen]);
 
   const { active, editable } = context;
-  const block = selection?.block ?? context.block;
-  const language = block?.type === "codeBlock" ? (block.props.language || "text") : null;
+  const { block, singleBlock } = selection || context;
+  const code = block?.type === "codeBlock";
+  const language = code && singleBlock ? (block.props.language || "text") : null;
   const activeKind = BLOCK_KINDS.find(([kind, , props]) => blockMatches(block, kind, props));
-  const { family, size, inheritsFamily, inheritsSize, fonts } = typography;
-  const fontLabel = fonts.find(({ id }) => id === family)?.label ?? "字体";
-  const formatDisabled = !editable || Boolean(language);
+  const cursorSlot = styleSlotForBlock(block);
+  const cursorStyle = textStyles.styles[cursorSlot];
+  const fontLabel = code ? "等宽"
+    : textStyles.fonts.find(({ id }) => id === cursorStyle?.family)?.label ?? "字体";
+  const formatDisabled = !editable || code;
 
   const apply = (action) => {
     if (!editor.isEditable) return;
@@ -533,19 +667,15 @@ function FormatToolbar({ editor, dark, typography, onTypographyChange, selection
     apply(action);
   };
 
-  const chooseTypography = (change) => {
-    setMenu(null);
-    editor.focus();
-    onTypographyChange(change);
-  };
-
   const trigger = (kind, label, content, options = {}) => (
     <button type="button" className={"fn-format-button fn-format-trigger" + (options.className ?? "")}
             aria-label={label} title={label} aria-expanded={menu?.kind === kind}
             disabled={!editable || options.disabled}
             onClick={(event) => {
               const anchor = event.currentTarget;
-              setMenu((open) => open?.kind === kind ? null : { kind, anchor });
+              setMenu((open) => open?.kind === kind ? null : {
+                kind, anchor, slot: cursorSlot || "body", showCodeHint: code,
+              });
             }}>
       {typeof content === "string" ? <span className="fn-format-trigger-label">{content}</span> : content}
       <span className="fn-format-chevron" aria-hidden="true" />
@@ -553,27 +683,25 @@ function FormatToolbar({ editor, dark, typography, onTypographyChange, selection
   );
 
   const separator = (group) => <span className="fn-format-separator" data-after={group} aria-hidden="true" />;
-  const stepper = <FontSizeStepper size={size} inheritsSize={inheritsSize} editable={editable}
-                                  onChange={onTypographyChange} />;
-
   return (
     <div ref={toolbarRef} className={(floating ? "fn-toolbar" : "fn-dock") + (dark ? " dark" : "")}
          role="toolbar" aria-label={floating ? "文字格式" : "字样与格式"}
          style={floating ? position ?? { visibility: "hidden", left: 0, top: 0 } : undefined}
          onMouseDown={(event) => event.preventDefault()}>
       <div className="fn-format-row">
-        {!floating && <>
-          <div className="fn-format-group" data-group="typography" role="group" aria-label="字体与字号">
-            {trigger("typography", "字体", fontLabel)}
-            {stepper}
-          </div>
-          {separator("typography")}
-        </>}
         <div className="fn-format-group" data-group="paragraph" role="group" aria-label="段落">
           {trigger("block", "段落字样", activeKind?.[1] ?? "正文", { className: " fn-format-block" })}
           {language && trigger("language", "代码语言", floating ? "语言" : language, { className: " fn-format-language" })}
         </div>
         {separator("paragraph")}
+        {!floating && <>
+          <div className="fn-format-group" data-group="typography" role="group" aria-label="字体与字号">
+            {trigger("typography", "字体", fontLabel)}
+            {cursorStyle && <FontSizeStepper slot={cursorSlot} appearance={cursorStyle} editable={editable}
+                                            onChange={(style) => onTextStyleChange({ slot: cursorSlot, style })} />}
+          </div>
+          {separator("typography")}
+        </>}
         <div className="fn-format-group" data-group="marks" role="group" aria-label="文字样式">
           {INLINE_STYLES.map(([style, label, title]) => (
             <button key={style} type="button" className="fn-format-button fn-format-mark" data-style={style}
@@ -603,25 +731,14 @@ function FormatToolbar({ editor, dark, typography, onTypographyChange, selection
       {menu && (
         <FormatPopover key={menu.kind} kind={menu.kind} anchor={menu.anchor} dark={dark}
                        toolbarPosition={position} popoverRef={popoverRef}>
-          {menu.kind === "typography" && <>
-            {floating && <div className="fn-format-size-row"><span>字号</span>{stepper}</div>}
-            <div className="fn-format-options">
-              <FormatOption label="跟随全局" selected={inheritsFamily}
-                            onClick={() => chooseTypography({ family: "global" })} />
-              {fonts.map(({ id, label, css }) => (
-                <FormatOption key={id} label={label} css={css} selected={!inheritsFamily && family === id}
-                              onClick={() => chooseTypography({ family: id })} />
-              ))}
-            </div>
-            <div className="fn-format-popover-footer">
-              <button type="button" className="fn-format-option"
-                      onClick={() => chooseTypography({ reset: true })}>恢复全局默认</button>
-              {floating && <button type="button" className="fn-format-option" onClick={() => {
-                setMenu(null);
-                onPin();
-              }}>固定顶部格式栏</button>}
-            </div>
-          </>}
+          {menu.kind === "typography" && (
+            <TextStylePanel slot={menu.slot} showCodeHint={menu.showCodeHint} textStyles={textStyles} editable={editable}
+                            onSelectSlot={(slot) => setMenu({ ...menu, slot, showCodeHint: false })}
+                            onChange={(style) => onTextStyleChange({ slot: menu.slot, style })}
+                            onReset={() => onTextStyleChange({ slot: menu.slot, reset: true })}
+                            onPromote={() => onTextStyleChange({ promote: true })}
+                            onPin={floating ? () => { setMenu(null); onPin(); } : undefined} />
+          )}
           {menu.kind === "block" && (
             <div className="fn-format-options">
               {BLOCK_KINDS.map(([kind, label, props]) => (
@@ -662,7 +779,7 @@ function DockToolbar(props) {
   return <FormatToolbar {...props} />;
 }
 
-function FnFormatToolbar({ editor, typography, ...props }) {
+function FnFormatToolbar({ editor, textStyles, ...props }) {
   const [selection, setSelection] = useState(null);
   const update = useCallback(() => {
     const selected = window.getSelection();
@@ -678,13 +795,12 @@ function FnFormatToolbar({ editor, typography, ...props }) {
       setSelection(null);
       return;
     }
-    const blocks = editor.getSelection()?.blocks;
-    setSelection({ rect, block: blocks?.length === 1 ? blocks[0] : null });
+    setSelection({ rect, ...getFormattingContext(editor) });
   }, [editor]);
 
   useLayoutEffect(() => {
     update();
-  }, [update, typography.family, typography.size]);
+  }, [update, textStyles.styles]);
 
   useEffect(() => {
     const tiptap = editor._tiptapEditor;
@@ -701,7 +817,7 @@ function FnFormatToolbar({ editor, typography, ...props }) {
   }, [editor, update]);
 
   if (!selection) return null;
-  return <FormatToolbar {...props} editor={editor} typography={typography} selection={selection} />;
+  return <FormatToolbar {...props} editor={editor} textStyles={textStyles} selection={selection} />;
 }
 
 function App() {
@@ -710,9 +826,9 @@ function App() {
   const [themeMode, setThemeMode] = useState("auto");
   const dark = themeMode === "auto" ? systemDark : themeMode === "dark";
   const [formatBarVisible, setFormatBarVisible] = useState(false);
-  const [typography, setTypography] = useState({
-    family: "system", size: 16, inheritsFamily: true, inheritsSize: true, fonts: [],
-  });
+  const [textStyles, setTextStyles] = useState(DEFAULT_TEXT_STYLES);
+  const currentTextStyles = useRef(DEFAULT_TEXT_STYLES);
+  const pendingSizes = useRef({});
   const saveRevision = useRef(0);
   const postedRevision = useRef(0);
   const loading = useRef(false);
@@ -726,6 +842,35 @@ function App() {
       return `floatnotes://media/${name}`;
     },
   });
+
+  const syncTextStyles = useCallback((value) => {
+    currentTextStyles.current = value;
+    writeTextStyleCSS(value.styles);
+    setTextStyles(value);
+  }, []);
+
+  const updateTextStyle = useCallback((slot, changes) => {
+    const current = currentTextStyles.current;
+    syncTextStyles({
+      ...current,
+      styles: { ...current.styles, [slot]: { ...current.styles[slot], ...changes } },
+    });
+  }, [syncTextStyles]);
+
+  const receiveTextStyles = useCallback((value) => {
+    const styles = {};
+    for (const [slot, defaults] of Object.entries(DEFAULT_TEXT_STYLES.styles)) {
+      const resolved = { ...defaults, ...value.styles?.[slot] };
+      const pending = pendingSizes.current[slot];
+      if (pending !== undefined && pending !== resolved.size) {
+        styles[slot] = { ...resolved, size: pending, inheritsSize: false };
+      } else {
+        delete pendingSizes.current[slot];
+        styles[slot] = resolved;
+      }
+    }
+    syncTextStyles({ styles, fonts: value.fonts ?? [] });
+  }, [syncTextStyles]);
 
   const emitChange = useCallback(async () => {
     if (loading.current) return;
@@ -796,7 +941,7 @@ function App() {
       setFontSize(px) {
         const n = Number(px);
         if (Number.isFinite(n) && n >= 8 && n <= 48) {
-          document.documentElement.style.setProperty("--fn-font-size", n + "px");
+          updateTextStyle("body", { size: n, inheritsSize: false });
         }
       },
       setFormatBarVisible(visible) {
@@ -805,8 +950,8 @@ function App() {
       dismissFormatMenu() {
         window.dispatchEvent(new Event("fn-dismiss-format-menu"));
       },
-      setNoteTypography(value) {
-        setTypography(value);
+      setTextStyles(value) {
+        if (value) receiveTextStyles(value);
       },
       // 笔记背景图。key 是 BackgroundCatalog 里的文件名（不含扩展名），
       // "none" 表示不要背景。isDark 决定用深护罩还是浅护罩。
@@ -840,7 +985,7 @@ function App() {
       // 正文字体（CSS font-family 字符串）
       setFontFamily(css) {
         if (typeof css === "string" && css.trim()) {
-          document.documentElement.style.setProperty("--fn-font-family", css);
+          updateTextStyle("body", { cssFamily: css });
         }
       },
       // 追加一段 Markdown 到文档末尾（今日笔记用）
@@ -1030,6 +1175,14 @@ function App() {
           out.bnToolbarFoundOnDomSelection = !!document.querySelector(".bn-formatting-toolbar");
           out.codeLanguageRowOnParagraph = !!button("代码语言");
           if (out.ourToolbarShownOnDomSelection) {
+            button("字体与字号")?.click();
+            await wait(60);
+            out.textStyleSlotOnParagraph = popover()?.querySelector(".fn-style-slot[aria-pressed='true']")?.dataset.slot;
+            popover()?.querySelector(".fn-style-slot[data-slot='h2']")?.click();
+            await wait(60);
+            out.textStyleSlotSwitch = popover()?.querySelector(".fn-style-slot[aria-pressed='true']")?.dataset.slot;
+            window.dispatchEvent(new Event("fn-dismiss-format-menu"));
+            await wait(60);
             if (adjacentText) button("粗体")?.click();
             await choose("字色", "文字红");
             out.clickRedApplied = editor.getActiveStyles().textColor === "red";
@@ -1103,7 +1256,7 @@ function App() {
     };
     log("BlockNote 已初始化，块数=" + editor.document.length);
     post({ type: "ready" });
-  }, [editor, emitChange]);
+  }, [editor, emitChange, receiveTextStyles, updateTextStyle]);
 
   // 跟随系统深浅色
   useEffect(() => {
@@ -1198,23 +1351,42 @@ function App() {
     return () => window.removeEventListener("fn-theme", h);
   }, []);
 
-  const changeTypography = (change) => {
-    // 先更新本地数值，快速连续点字号时每次都会生效，Swift 回传最终有效设置。
-    setTypography((current) => ({
-      ...current,
-      ...(change.size !== undefined ? { size: change.size, inheritsSize: false } : {}),
-      ...(change.family ? {
-        family: change.family === "global" ? current.family : change.family,
-        inheritsFamily: change.family === "global",
-      } : {}),
-    }));
-    post({ type: "typographyChange", ...change });
+  const changeTextStyle = ({ slot, style, reset, promote }) => {
+    if (!editor.isEditable) return;
+    if (promote) {
+      post({ type: "textStyleChange", promote: true });
+      return;
+    }
+    if (reset) {
+      delete pendingSizes.current[slot];
+      post({ type: "textStyleChange", slot, reset: true });
+      return;
+    }
+
+    const current = currentTextStyles.current.styles[slot];
+    if (style.step !== undefined) {
+      const limits = TEXT_STYLE_SLOTS[slot];
+      const size = clamp(Math.round(current.size) + style.step, current.minSize ?? limits.min, current.maxSize ?? limits.max);
+      if (current.size === size) return;
+      pendingSizes.current[slot] = size;
+      style = { size };
+    }
+    const { family, ...changes } = style;
+    const previewFamily = currentTextStyles.current.fonts.find(({ id }) => id === family);
+    updateTextStyle(slot, {
+      ...changes,
+      ...(style.size !== undefined ? { inheritsSize: false } : {}),
+      ...(family === "global" ? { inheritsFamily: true } : {}),
+      ...(previewFamily ? { family, cssFamily: previewFamily.css, inheritsFamily: false } : {}),
+      own: true,
+    });
+    post({ type: "textStyleChange", slot, style });
   };
 
   return (
     <div className="fn-app">
-      {formatBarVisible && <DockToolbar editor={editor} dark={dark} typography={typography}
-                                         onTypographyChange={changeTypography} />}
+      {formatBarVisible && <DockToolbar editor={editor} dark={dark} textStyles={textStyles}
+                                         onTextStyleChange={changeTextStyle} />}
       <BlockNoteView
         editor={editor}
         theme={dark ? "dark" : "light"}
@@ -1222,8 +1394,8 @@ function App() {
         onChange={emitChange}
       />
       {!formatBarVisible && (
-        <FnFormatToolbar editor={editor} dark={dark} typography={typography}
-                         onTypographyChange={changeTypography}
+        <FnFormatToolbar editor={editor} dark={dark} textStyles={textStyles}
+                         onTextStyleChange={changeTextStyle}
                          onPin={() => post({ type: "setFormatBar", open: true })} />
       )}
     </div>
