@@ -63,9 +63,12 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         // 而自己新建的窗口一切正常 —— 表现出来就是「只有刚打开那个窗口存不住」。
         // 根子上是「有的窗口有文件、有的没有」这种不一致，这里一次性消灭掉：
         // 只要窗口开出来，磁盘上就一定有对应的 .md。
-        NoteStore.shared.touchNote(id)
+        let store = NoteStore.shared
+        store.touchNote(id)
+        // 用户可能在 WebKit 就绪前就关窗。先把预填内容加入待写队列。
+        if let prefill { store.scheduleSave(id, markdown: prefill) }
 
-        let frame = NoteStore.shared.loadFrame(for: id) ?? defaultFrame()
+        let frame = store.loadFrame(for: id) ?? defaultFrame()
         let panel = NotePanel(noteID: id, frame: frame, level: currentLevel)
         panel.delegate = self
         panel.title = id
@@ -75,21 +78,16 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         editor.setFontSize(Settings.shared.noteFontSize)
         editor.setFontFamily(FontCatalog.css(for: Settings.shared.noteFontFamily))
         editor.onLog = { [weak self] msg in self?.onLog?(msg) }
-        editor.onReady = { [weak editor, weak panel] in
-            if let prefill {
-                // 划词新建：直接灌入预填内容并立刻落盘
-                editor?.load(markdown: NoteStore.toEditorForm(prefill))
-                NoteStore.shared.scheduleSave(id, markdown: prefill)
-            } else {
-                // 磁盘上是相对路径，交给编辑器要换成 floatnotes://
-                editor?.load(markdown: NoteStore.toEditorForm(NoteStore.shared.load(id)))
-            }
-            editor?.setFontSize(Settings.shared.noteFontSize)
-            editor?.setFontFamily(FontCatalog.css(for: Settings.shared.noteFontFamily))
-            editor?.setTheme(Settings.shared.theme(for: id))
+        editor.onReady = { [weak self, weak editor, weak panel] in
+            guard let editor, let panel, self?.panels[id] === panel else { return }
+            // 磁盘上的相对附件路径由编辑器通过 floatnotes:// 加载。
+            editor.load(markdown: NoteStore.toEditorForm(prefill ?? store.load(id)))
+            editor.setFontSize(Settings.shared.noteFontSize)
+            editor.setFontFamily(FontCatalog.css(for: Settings.shared.noteFontFamily))
+            editor.setTheme(Settings.shared.theme(for: id))
             let bg = Settings.shared.background(for: id)
-            editor?.setBackground(bg, isDark: BackgroundCatalog.isDark(bg))
-            panel?.applyAppearance(opacity: Settings.shared.opacity(for: id))
+            editor.setBackground(bg, isDark: BackgroundCatalog.isDark(bg))
+            panel.applyAppearance(opacity: Settings.shared.opacity(for: id))
             NotificationCenter.default.post(name: .floatNotesEditorReady, object: nil)
         }
         editor.onChange = { markdown in
@@ -147,10 +145,12 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
 
     // MARK: - 关闭 / 删除
 
+    /// 供已有探针和自检同步清理，真实关窗走 closeAfterSaving。
     func close(_ id: String) {
         guard let p = panels[id] else { return }
         NoteStore.shared.flush()
         panels.removeValue(forKey: id)
+        (p.contentView as? WebEditorView)?.onChange = nil
         p.delegate = nil
         p.close()
         rememberSession()
@@ -159,11 +159,65 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     func closeAll() {
         NoteStore.shared.flush()
         for (_, p) in panels {
+            (p.contentView as? WebEditorView)?.onChange = nil
             p.delegate = nil
             p.close()
         }
         panels.removeAll()
         rememberSession()
+    }
+
+    func closeAfterSaving(_ id: String, completion: @escaping (Bool) -> Void = { _ in }) {
+        guard let panel = panels[id] else { completion(true); return }
+        saveBeforeClosing(panel) { [weak self] saved in
+            if saved, self?.panels[id] === panel { panel.close() }
+            completion(saved)
+        }
+    }
+
+    /// 退出时先保存每个编辑器，同时保留打开的笔记供下次恢复。
+    func saveBeforeQuitting(completion: @escaping (Bool) -> Void) {
+        let group = DispatchGroup()
+        var allSaved = true
+        for panel in panels.values {
+            group.enter()
+            saveBeforeClosing(panel) { saved in
+                allSaved = allSaved && saved
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) {
+            if !allSaved {
+                for panel in self.panels.values {
+                    (panel.contentView as? WebEditorView)?.resumeEditingAfterCloseFailure()
+                }
+            }
+            completion(allSaved)
+        }
+    }
+
+    private func saveBeforeClosing(_ panel: NotePanel, completion: @escaping (Bool) -> Void) {
+        let id = panel.noteID
+        let store = NoteStore.shared
+        guard let editor = panel.contentView as? WebEditorView else {
+            completion(store.flushPendingWrite(for: id))
+            return
+        }
+        editor.snapshotForClose { [weak self, weak panel, weak editor] ready, markdown in
+            guard let panel, self?.panels[id] === panel else { completion(true); return }
+            guard ready else {
+                editor?.resumeEditingAfterCloseFailure()
+                CaptureToast.shared.show("「\(id)」保存未完成，请重试", accent: .systemRed)
+                completion(false)
+                return
+            }
+            if let markdown, store.hasPendingWrite(id) || NoteStore.toDiskForm(markdown) != store.load(id) {
+                store.scheduleSave(id, markdown: markdown)
+            }
+            let saved = store.flushPendingWrite(for: id)
+            if !saved { editor?.resumeEditingAfterCloseFailure() }
+            completion(saved)
+        }
     }
 
     /// 删除笔记（文件一起删）
@@ -321,9 +375,16 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
 
     // MARK: - NSWindowDelegate
 
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard let panel = sender as? NotePanel else { return true }
+        closeAfterSaving(panel.noteID)
+        return false
+    }
+
     func windowWillClose(_ notification: Notification) {
         guard let w = notification.object as? NotePanel else { return }
         NoteStore.shared.flush()
+        (w.contentView as? WebEditorView)?.onChange = nil
         NoteStore.shared.saveFrame(w.frame, for: w.noteID)
         panels.removeValue(forKey: w.noteID)
         rememberSession()

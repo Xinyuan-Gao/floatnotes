@@ -266,9 +266,15 @@ final class NoteStore {
         // ★ 写失败的内容必须留在 dirty 里。
         //   之前是无条件 removeAll()：只要写失败一次，用户刚打的字就
         //   彻底没了 —— 界面上没提示，重试也不会再写第二次。
-        for (id, text) in dirty where writeNow(id, text) {
-            dirty.removeValue(forKey: id)
-        }
+        for id in Array(dirty.keys) { flushPendingWrite(for: id) }
+    }
+
+    @discardableResult
+    func flushPendingWrite(for id: String) -> Bool {
+        guard let text = dirty[id] else { return true }
+        guard writeNow(id, text) else { return false }
+        dirty.removeValue(forKey: id)
+        return true
     }
 
     /// 还有多少篇没成功落盘（自检 / 诊断用）

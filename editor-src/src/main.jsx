@@ -3,6 +3,9 @@ import { createRoot } from "react-dom/client";
 import { useCreateBlockNote } from "@blocknote/react";
 import { BlockNoteView } from "@blocknote/mantine";
 import { zh } from "@blocknote/core/locales";
+import remarkGfm from "remark-gfm";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
 
 import "@blocknote/core/fonts/inter.css";
 import "@blocknote/mantine/style.css";
@@ -115,9 +118,20 @@ const HIGHLIGHT_HEX = {
   blue: "#a5d8ff", purple: "#eebefa", pink: "#fcc2d7", gray: "#e9ecef",
 };
 
-const TOKEN_RE = /FNCOLORTOKEN(\d+)Z/g;
-// 判断用：不能带 /g，否则 test() 会移动 lastIndex，下一次就漏判
-const TOKEN_TEST = /FNCOLORTOKEN\d+Z/;
+function colorTokenPrefix(source) {
+  let prefix = "FNCOLORTOKEN";
+  while (source.includes(prefix)) prefix += "X";
+  return prefix;
+}
+
+function colorTokenPattern(prefix) {
+  return new RegExp(":" + prefix + "(\\d+)Z:", "g");
+}
+
+function colorToken(prefix, index) {
+  // 和 span 标签一样用标点包住占位符，避免 Markdown 改写相邻的粗体和斜体。
+  return ":" + prefix + index + "Z:";
+}
 
 function hexToName(hex, table) {
   if (!hex) return null;
@@ -131,42 +145,60 @@ function hexToName(hex, table) {
 }
 
 function escapeHtml(s) {
-  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  // GFM 表格会把裸竖线当成分栏，即使竖线写在 span 内。
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;").replace(/\|/g, "&#124;");
+}
+
+function unescapeHtml(text) {
+  const entities = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&#124;": "|" };
+  return text.replace(/&(?:amp|lt|gt|#124);/g, (entity) => entities[entity]);
+}
+
+// 链接和表格也可以应用行内样式。
+function mapStyledText(blocks, transform) {
+  const mapInline = (content) => content.flatMap((inline) => {
+    if (inline.type === "text") return transform(inline);
+    if (inline.type === "link") inline.content = inline.content.flatMap(transform);
+    return [inline];
+  });
+  for (const block of blocks) {
+    if (Array.isArray(block.content)) {
+      block.content = mapInline(block.content);
+    } else if (block.content?.type === "tableContent") {
+      for (const row of block.content.rows) {
+        row.cells = row.cells.map((cell) => Array.isArray(cell)
+          ? mapInline(cell)
+          : { ...cell, content: mapInline(cell.content) });
+      }
+    }
+    if (block.children?.length) mapStyledText(block.children, transform);
+  }
 }
 
 /// 导出前：把带色文字换成占位符，返回 [副本, 记录表]
 function withColorTokens(doc) {
   const store = [];
-  const clone = JSON.parse(JSON.stringify(doc));
-  const walk = (blocks) => {
-    for (const b of blocks || []) {
-      if (Array.isArray(b.content)) {
-        for (const ic of b.content) {
-          if (ic.type !== "text" || !ic.styles) continue;
-          const tc = ic.styles.textColor && ic.styles.textColor !== "default"
-            ? ic.styles.textColor : null;
-          const bg = ic.styles.backgroundColor && ic.styles.backgroundColor !== "default"
-            ? ic.styles.backgroundColor : null;
-          if (!tc && !bg) continue;
-          store.push({ text: ic.text, textColor: tc, backgroundColor: bg });
-          // 只摘掉颜色，粗体/斜体这些还要留给 BlockNote 去序列化
-          delete ic.styles.textColor;
-          delete ic.styles.backgroundColor;
-          ic.text = "FNCOLORTOKEN" + (store.length - 1) + "Z";
-        }
-      }
-      walk(b.children);
-    }
-  };
-  walk(clone);
-  return [clone, store];
+  const snapshot = JSON.stringify(doc);
+  const clone = JSON.parse(snapshot);
+  const prefix = colorTokenPrefix(snapshot);
+  mapStyledText(clone, (inline) => {
+    const { textColor, backgroundColor, ...styles } = inline.styles || {};
+    const fg = textColor === "default" ? undefined : textColor;
+    const bg = backgroundColor === "default" ? undefined : backgroundColor;
+    if (!fg && !bg) return [inline];
+    store.push({ text: inline.text, textColor: fg, backgroundColor: bg });
+    return [{ ...inline, text: colorToken(prefix, store.length - 1), styles }];
+  });
+  return [clone, store, prefix];
 }
 
 /// 导出后：把占位符换成内联 HTML
-function expandColorTokens(md, store) {
-  return md.replace(TOKEN_RE, (_, n) => {
+function expandColorTokens(md, store, prefix) {
+  if (!store.length) return md;
+  return md.replace(colorTokenPattern(prefix), (token, n) => {
     const e = store[Number(n)];
-    if (!e) return "";
+    if (!e) return token;
     const css = [];
     if (e.textColor) css.push("color:" + (COLOR_HEX[e.textColor] || e.textColor));
     if (e.backgroundColor) {
@@ -177,72 +209,95 @@ function expandColorTokens(md, store) {
   });
 }
 
-/// 导入前：把内联 HTML 换回占位符
+async function serializeMarkdown(editor) {
+  const [doc, store, prefix] = withColorTokens(editor.document);
+  const markdown = await editor.blocksToMarkdownLossy(doc);
+  return expandColorTokens(markdown || "", store, prefix);
+}
+
+const markdownParser = unified().use(remarkParse).use(remarkGfm).freeze();
+
+function markdownCodeRanges(markdown) {
+  const ranges = [];
+  const visit = (node) => {
+    if (node.type === "code" || node.type === "inlineCode") {
+      ranges.push({
+        start: node.position.start.offset,
+        end: node.position.end.offset,
+        block: node.type === "code",
+      });
+    } else {
+      node.children?.forEach(visit);
+    }
+  };
+  visit(markdownParser.parse(markdown));
+  return ranges;
+}
+
+/// 导入前：只把代码之外的颜色标签换回占位符。
 function extractColorTokens(md) {
   const store = [];
-  const out = String(md).replace(
+  const prefix = colorTokenPrefix(md);
+  if (!md.includes('<span style="')) return [md, store, prefix];
+
+  const codeRanges = markdownCodeRanges(md);
+  let nextCode = 0;
+  const out = md.replace(
     /<span style="([^"]*)">([\s\S]*?)<\/span>/g,
-    (whole, css, text) => {
+    (whole, css, text, offset) => {
+      const end = offset + whole.length;
+      while (codeRanges[nextCode]?.end <= offset) nextCode++;
+      for (let i = nextCode; i < codeRanges.length && codeRanges[i].start < end; i++) {
+        const range = codeRanges[i];
+        // 普通带色文字可能包含一对反引号，遇到横跨代码的标签则保留原文。
+        if (range.block || range.start <= offset || range.end >= end) return whole;
+      }
       const fg = /(?:^|;)\s*color:\s*([^;]+)/.exec(css)?.[1];
       const bg = /background-color:\s*([^;]+)/.exec(css)?.[1];
       const textColor = hexToName(fg, COLOR_HEX);
       const backgroundColor = hexToName(bg, HIGHLIGHT_HEX);
       if (!textColor && !backgroundColor) return text;   // 认不出就只留文字
-      store.push({ text, textColor, backgroundColor });
-      return "FNCOLORTOKEN" + (store.length - 1) + "Z";
+      store.push({ text: unescapeHtml(text), textColor, backgroundColor });
+      return colorToken(prefix, store.length - 1);
     }
   );
-  return [out, store];
+  return [out, store, prefix];
 }
 
 /// 载入之后：把正文里的占位符拆成「真文字 + 颜色样式」
-function splitTokenContent(content, store) {
-  const out = [];
-  for (const ic of content || []) {
-    if (ic.type !== "text" || !ic.text || !TOKEN_TEST.test(ic.text)) {
-      out.push(ic);
-      continue;
-    }
-    TOKEN_RE.lastIndex = 0;
-    let last = 0, m;
-    while ((m = TOKEN_RE.exec(ic.text))) {
-      if (m.index > last) {
-        out.push({ type: "text", text: ic.text.slice(last, m.index), styles: { ...ic.styles } });
+function applyColorTokens(blocks, store, prefix) {
+  if (!store.length) return;
+  const pattern = colorTokenPattern(prefix);
+  mapStyledText(blocks, (inline) => {
+    if (!inline.text?.includes(prefix)) return [inline];
+    const fragments = [];
+    let last = 0;
+    for (const match of inline.text.matchAll(pattern)) {
+      const entry = store[Number(match[1])];
+      if (!entry) continue;
+      if (match.index > last) {
+        fragments.push({ ...inline, text: inline.text.slice(last, match.index) });
       }
-      const e = store[Number(m[1])];
-      const styles = { ...ic.styles };
-      if (e?.textColor) styles.textColor = e.textColor;
-      if (e?.backgroundColor) styles.backgroundColor = e.backgroundColor;
-      out.push({ type: "text", text: e ? e.text : "", styles });
-      last = m.index + m[0].length;
+      const styles = { ...inline.styles };
+      if (entry.textColor) styles.textColor = entry.textColor;
+      if (entry.backgroundColor) styles.backgroundColor = entry.backgroundColor;
+      fragments.push({ ...inline, text: entry.text, styles });
+      last = match.index + match[0].length;
     }
-    if (last < ic.text.length) {
-      out.push({ type: "text", text: ic.text.slice(last), styles: { ...ic.styles } });
+    if (last < inline.text.length) {
+      fragments.push({ ...inline, text: inline.text.slice(last) });
     }
-  }
-  return out;
-}
-
-/// 载入之后：把含占位符的块改写成「真文字 + 颜色样式」。
-/// 必须整块换 content，而不是改文字 —— 占位符会被拆成多段，
-/// 每段的样式（粗体等）要继承原来的，颜色只加在对应的那一段上。
-function applyColorTokens(editor, store) {
-  const fix = (blocks) => {
-    for (const b of blocks || []) {
-      if (Array.isArray(b.content) &&
-          b.content.some((ic) => ic.type === "text" && ic.text && TOKEN_TEST.test(ic.text))) {
-        editor.updateBlock(b.id, { content: splitTokenContent(b.content, store) });
-      }
-      fix(b.children);
-    }
-  };
-  fix(editor.document);
+    return fragments;
+  });
 }
 
 // ── 格式工具栏 ───────────────────────────────────────────────//
-// 自带一个，而不是用 BlockNote 默认的那个：实测默认工具栏在选中文字时
-// **根本没有出现在 DOM 里**（toolbarFound=false），用户因此完全没地方选颜色。
-// 自己画还有一个好处：块类型和颜色能放在同一处，不用去翻斜杠菜单。
+// 选中文字时，把行内样式、块类型和颜色放在同一套工具栏里。
+
+const INLINE_STYLES = [
+  ["bold", "B", "粗体"], ["italic", "I", "斜体"], ["underline", "U", "下划线"],
+  ["strike", "S", "删除线"], ["code", "</>", "行内代码"],
+];
 
 const BLOCK_KINDS = [
   ["paragraph", "正文"],
@@ -258,50 +313,52 @@ const CODE_LANGS = ["text", "json", "markdown", "javascript", "typescript",
                     "python", "bash", "sql", "yaml", "xml", "css", "go", "rust", "java"];
 
 function FnFormatToolbar({ editor }) {
-  const [pos, setPos] = useState(null);
-  const [active, setActive] = useState({});
-
-  useEffect(() => {
-    const update = () => {
-      const sel = window.getSelection();
-      const root = document.querySelector(".bn-editor");
-      if (!sel || sel.isCollapsed || !sel.rangeCount || !root) {
-        setPos(null);
-        return;
-      }
-      const range = sel.getRangeAt(0);
-      if (!root.contains(range.commonAncestorContainer)) {
-        setPos(null);
-        return;
-      }
-      const r = range.getBoundingClientRect();
-      if (!r.width && !r.height) {
-        setPos(null);
-        return;
-      }
-      // 笔记窗口很小，工具栏默认浮在选区上方 ——
-      // 选区靠上时会顶出可视区，那时改成挂在下方；左右也要夹回窗口内
-      const below = r.top < 140;
-      const half = 210;
-      const x = Math.min(Math.max(r.left + r.width / 2, half), window.innerWidth - half);
-      setPos({ x, y: below ? r.bottom : r.top, below });
-      try {
-        setActive(editor.getActiveStyles() || {});
-      } catch (e) {
-        setActive({});
-      }
-    };
-    document.addEventListener("selectionchange", update);
-    return () => document.removeEventListener("selectionchange", update);
+  const [selection, setSelection] = useState(null);
+  const update = useCallback(() => {
+    const sel = window.getSelection();
+    const root = document.querySelector(".bn-editor");
+    if (!editor.isEditable || !sel || sel.isCollapsed || !sel.rangeCount || !root) {
+      setSelection(null);
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    const rect = range.getBoundingClientRect();
+    if (!root.contains(range.commonAncestorContainer) || (!rect.width && !rect.height)) {
+      setSelection(null);
+      return;
+    }
+    const blocks = editor.getSelection()?.blocks;
+    const block = blocks?.length === 1 ? blocks[0] : null;
+    const codeBlock = block?.type === "codeBlock" ? block : null;
+    const below = rect.top < 140;
+    const half = Math.min(218, window.innerWidth / 2);
+    const x = Math.min(Math.max(rect.left + rect.width / 2, half), window.innerWidth - half);
+    setSelection({
+      x, y: below ? rect.bottom : rect.top, below, codeBlock,
+      active: editor.getActiveStyles(),
+    });
   }, [editor]);
 
-  if (!pos) return null;
+  useEffect(() => {
+    const unsubscribe = editor.onSelectionChange(update);
+    document.addEventListener("selectionchange", update);
+    window.addEventListener("resize", update);
+    return () => {
+      unsubscribe();
+      document.removeEventListener("selectionchange", update);
+      window.removeEventListener("resize", update);
+    };
+  }, [editor, update]);
 
-  // 按住不放会清掉选区，工具栏就没了 —— preventDefault 保住选中状态
+  if (!selection) return null;
+  const { x, y, below, active, codeBlock } = selection;
+
   const hold = (fn) => (e) => {
     e.preventDefault();
     e.stopPropagation();
+    if (!editor.isEditable) return;
     fn();
+    update();
   };
   const style = (s) => hold(() => editor.toggleStyles({ [s]: true }));
   const setColor = (key, value) => hold(() => editor.addStyles({ [key]: value }));
@@ -310,56 +367,54 @@ function FnFormatToolbar({ editor }) {
     if (b) editor.updateBlock(b, { type: kind, props: { ...(props || {}) } });
   });
 
-  const Btn = ({ on, label, title }) => (
-    <button
-      className={"fn-tb-btn" + (on ? " on" : "")}
-      onMouseDown={on === undefined ? undefined : undefined}
-      onClick={on}
-      title={title || label}
-    >{label}</button>
-  );
+  const swatches = (key, labelPrefix, colors, palette) => colors.map(([name, label]) => {
+    const pressed = (active[key] ?? "default") === name;
+    return (
+      <button key={name} className={"fn-tb-swatch" + (pressed ? " on" : "")}
+              aria-pressed={pressed} title={labelPrefix + label}
+              style={{ background: palette[name] || "transparent" }}
+              onClick={setColor(key, name)} />
+    );
+  });
 
   return (
-    <div className={"fn-toolbar" + (pos.below ? " below" : "")}
-         style={{ left: pos.x, top: pos.y }}
+    <div className={"fn-toolbar" + (below ? " below" : "")}
+         role="toolbar" aria-label="文字格式"
+         style={{ left: x, top: y }}
          onMouseDown={(e) => e.preventDefault()}>
       <div className="fn-tb-row">
-        <Btn on={style("bold")} label="B" title="粗体" />
-        <Btn on={style("italic")} label="I" title="斜体" />
-        <Btn on={style("underline")} label="U" title="下划线" />
-        <Btn on={style("strike")} label="S" title="删除线" />
-        <Btn on={style("code")} label="&lt;/&gt;" title="行内代码" />
+        {INLINE_STYLES.map(([key, label, title]) => (
+          <button key={key} className={"fn-tb-btn" + (active[key] ? " on" : "")}
+                  aria-pressed={!!active[key]} title={title} onClick={style(key)}>{label}</button>
+        ))}
         <span className="fn-tb-sep" />
         {BLOCK_KINDS.map(([kind, label, props]) => (
           <button key={label} className="fn-tb-btn fn-tb-wide"
                   onClick={setBlock(kind, props)} title={"转为" + label}>{label}</button>
         ))}
       </div>
-      <div className="fn-tb-row">
+      <div className="fn-tb-row fn-tb-colors">
         <span className="fn-tb-label">字色</span>
-        {TEXT_COLORS.map(([name, label]) => (
-          <button key={"fg" + name} className="fn-tb-swatch" title={"文字" + label}
-                  style={{ background: COLOR_HEX[name] || "transparent" }}
-                  onClick={setColor("textColor", name)} />
-        ))}
+        {swatches("textColor", "文字", TEXT_COLORS, COLOR_HEX)}
         <span className="fn-tb-sep" />
         <span className="fn-tb-label">高亮</span>
-        {HIGHLIGHT_COLORS.map(([name, label]) => (
-          <button key={"bg" + name} className="fn-tb-swatch" title={"高亮" + label}
-                  style={{ background: HIGHLIGHT_HEX[name] || "transparent" }}
-                  onClick={setColor("backgroundColor", name)} />
-        ))}
+        {swatches("backgroundColor", "高亮", HIGHLIGHT_COLORS, HIGHLIGHT_HEX)}
       </div>
-      <div className="fn-tb-row">
-        <span className="fn-tb-label">代码语言</span>
-        {CODE_LANGS.map((l) => (
-          <button key={l} className="fn-tb-btn" title={"代码块语言 " + l}
-                  onClick={hold(() => {
-                    const b = editor.getTextCursorPosition?.()?.block;
-                    if (b) editor.updateBlock(b, { type: "codeBlock", props: { language: l } });
-                  })}>{l}</button>
-        ))}
-      </div>
+      {codeBlock && (
+        <div className="fn-tb-row">
+          <span className="fn-tb-label">代码语言</span>
+          {CODE_LANGS.map((language) => {
+            const pressed = codeBlock.props.language === language;
+            return (
+              <button key={language} className={"fn-tb-btn" + (pressed ? " on" : "")}
+                      aria-pressed={pressed} title={"代码块语言 " + language}
+                      onClick={hold(() => editor.updateBlock(codeBlock.id, { props: { language } }))}>
+                {language}
+              </button>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }
@@ -370,6 +425,10 @@ function App() {
   const [themeMode, setThemeMode] = useState("auto");
   const dark = themeMode === "auto" ? systemDark : themeMode === "dark";
   const rootRef = useRef(null);
+  const saveRevision = useRef(0);
+  const postedRevision = useRef(0);
+  const loading = useRef(false);
+  const loadInFlight = useRef(Promise.resolve());
 
   const editor = useCreateBlockNote({
     dictionary: zh,
@@ -381,13 +440,17 @@ function App() {
   });
 
   const emitChange = useCallback(async () => {
+    if (loading.current) return;
+    const revision = ++saveRevision.current;
     try {
-      const md = await editor.blocksToMarkdownLossy(editor.document);
+      const md = await serializeMarkdown(editor);
+      if (revision !== saveRevision.current) return;
       // 诊断用：真实打字到底有没有触发 onChange。
       // 「字进不去编辑器」和「进了但回调没触发」是两种完全不同的故障，
       // 没有这个计数器就只能靠猜。
       window.__fnChangeCount = (window.__fnChangeCount || 0) + 1;
       post({ type: "change", markdown: md });
+      postedRevision.current = revision;
     } catch (e) {
       log("Markdown 导出失败: " + e);
     }
@@ -396,31 +459,51 @@ function App() {
   // 暴露给 Swift 调用的 API
   useEffect(() => {
     window.FloatNotes = {
-      async load(markdown) {
-        if (!markdown || !markdown.trim()) return;
-        try {
-          // 先把内联 HTML 颜色换成占位符，让 BlockNote 正常解析结构；
-          // 载入完成后再把占位符拆回「真文字 + 颜色样式」
-          const [withTokens, store] = extractColorTokens(markdown);
-          const blocks = await editor.tryParseMarkdownToBlocks(withTokens);
-          if (blocks?.length) {
-            editor.replaceBlocks(editor.document, blocks);
-            if (store.length) applyColorTokens(editor, store);
-            log("已载入 " + blocks.length + " 个块"
-                + (store.length ? "（含 " + store.length + " 处颜色）" : ""));
+      load(markdown) {
+        if (!markdown?.trim()) return;
+        loadInFlight.current = loadInFlight.current.then(async () => {
+          try {
+            // 恢复颜色后再更新编辑器，避免自动保存中间的占位符。
+            const [withTokens, store, prefix] = extractColorTokens(markdown);
+            const blocks = await editor.tryParseMarkdownToBlocks(withTokens);
+            if (blocks?.length) {
+              applyColorTokens(blocks, store, prefix);
+              // 读取磁盘不是本地编辑，不应触发回写或标成待保存。
+              loading.current = true;
+              try {
+                editor.replaceBlocks(editor.document, blocks);
+              } finally {
+                loading.current = false;
+              }
+              log("已载入 " + blocks.length + " 个块"
+                  + (store.length ? "（含 " + store.length + " 处颜色）" : ""));
+            }
+          } catch (e) {
+            log("载入失败: " + e);
           }
-        } catch (e) {
-          log("载入失败: " + e);
-        }
+        });
+        return loadInFlight.current;
       },
       exportNow() {
-        emitChange();
+        void emitChange();
+      },
+      async flushForClose() {
+        await loadInFlight.current;
+        // Swift 已收到这一版时，由它同步刷掉已排队的防抖写入。
+        if (postedRevision.current === saveRevision.current) return null;
+        let revision, markdown;
+        do {
+          revision = saveRevision.current;
+          markdown = await serializeMarkdown(editor);
+        } while (revision !== saveRevision.current);
+        return markdown;
       },
       focus() {
         editor.focus();
       },
       setEditable(v) {
-        editor.isEditable = !!v;
+        // Tiptap 默认会把可编辑状态切换也发成一次内容更新。
+        editor._tiptapEditor.setEditable(!!v, false);
       },
       setFontSize(px) {
         const n = Number(px);
@@ -521,11 +604,7 @@ function App() {
         window.__fnMd = { done: false, value: null };
         (async () => {
           try {
-            // 先把带色片段换成占位符再交给 BlockNote 序列化，
-            // 拿回来再把占位符展开成内联 HTML —— 这样颜色才进得了 .md
-            const [doc, store] = withColorTokens(editor.document);
-            const raw = await editor.blocksToMarkdownLossy(doc);
-            window.__fnMd = { done: true, value: expandColorTokens(raw || "", store) };
+            window.__fnMd = { done: true, value: await serializeMarkdown(editor) };
           } catch (e) {
             window.__fnMd = { done: true, value: "ERR " + e };
           }
@@ -612,151 +691,63 @@ function App() {
         return { blocks: editor.document.length, markdownLength: md.length };
       },
 
-      // 自检用：把编辑器的「能力清单」原样报出来 ——
-      // 有哪些块类型、哪些内联样式、格式工具栏上实际有哪些按钮、
-      // 以及设了文字颜色之后 markdown 里还留不留得住。
-      // 光读 BlockNote 的类型定义没用，得看真实 DOM 和真实导出结果。
-      async _editorProbe() {
+      // 自检用：选中正文和代码，点击真正的工具栏。Swift 从自动保存的文件核对结果。
+      async _editorProbe(probeText, adjacentText) {
         const out = {};
-        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        const pm = editor._tiptapEditor;
+        const toolbar = () => document.querySelector(".fn-toolbar");
+        const button = (title) => [...(toolbar()?.querySelectorAll("button") ?? [])]
+          .find((item) => item.title === title);
+
+        const select = async (type, exactText) => {
+          let range;
+          pm.state.doc.descendants((node, pos, parent) => {
+            if (range || !node.isText || parent?.type.name !== type) return;
+            const start = exactText ? node.text.indexOf(exactText) : 0;
+            const length = exactText?.length ?? Math.min(6, node.text.length);
+            if (start >= 0 && length) range = { from: pos + start, to: pos + start + length };
+          });
+          if (!range) return false;
+          editor.focus();
+          pm.commands.setTextSelection(range);
+          // WebKit 有时只更新编辑器内部的选区，等浏览器选区同步后再检查工具栏。
+          await wait(80);
+          document.dispatchEvent(new Event("selectionchange"));
+          await wait(120);
+          return true;
+        };
+
         try {
           out.blockTypes = Object.keys(editor.schema.blockSpecs || {});
           out.styleSpecs = Object.keys(editor.schema.styleSpecs || {});
-          const cb = editor.schema.blockSpecs?.codeBlock;
-          out.codeBlockLanguageValues =
-            cb?.config?.propSchema?.language?.values ?? null;
-
-          // 选中一段真实文字，看格式工具栏冒出来什么
-          const pm = editor._tiptapEditor || editor.prosemirrorEditor;
-          let from = null, to = null;
-          pm.state.doc.descendants((node, pos) => {
-            if (from === null && node.isText && node.text.trim().length > 3) {
-              from = pos;
-              to = pos + Math.min(6, node.text.length);
-            }
-            return true;
-          });
-          out.selectionMade = from !== null;
-          if (from !== null) {
-            pm.commands.setTextSelection({ from, to });
-            await wait(500);
-            // 自带工具栏（实测不出现，记下来做对比）
-            out.bnToolbarFound = !!(
-              document.querySelector(".bn-formatting-toolbar") ||
-              document.querySelector('[class*="formatting-toolbar"]')
-            );
-            // 我们自己的工具栏：选中之后应该出现
-            let mine = document.querySelector(".fn-toolbar");
-            out.ourToolbarShownOnSelection = !!mine;
-            out.ourToolbarButtons = mine ? mine.querySelectorAll("button").length : 0;
-
-            // 工具栏要用到的 API 在 0.39 里是否真的存在
-            out.api = {
-              addStyles: typeof editor.addStyles,
-              toggleStyles: typeof editor.toggleStyles,
-              getActiveStyles: typeof editor.getActiveStyles,
-              getTextCursorPosition: typeof editor.getTextCursorPosition,
-              updateBlock: typeof editor.updateBlock,
-            };
-
-            // 用 DOM Range 再选一次 —— 真人拖选就是这个路径，
-            // 上面 PM 命令不一定触发 selectionchange
-            try {
-              const textNode = document.querySelector(".bn-editor [data-content-type] .bn-inline-content")
-                ?.firstChild;
-              if (textNode && textNode.nodeType === 3) {
-                const r = document.createRange();
-                r.setStart(textNode, 0);
-                r.setEnd(textNode, Math.min(4, textNode.length));
-                const ds = window.getSelection();
-                ds.removeAllRanges();
-                ds.addRange(r);
-                document.dispatchEvent(new Event("selectionchange"));
-                await wait(300);
-                mine = document.querySelector(".fn-toolbar");
-                out.ourToolbarShownOnDomSelection = !!mine;
-                out.ourToolbarButtons = mine ? mine.querySelectorAll("button").length : 0;
-
-                // 真的点一下色块，看颜色有没有落到文档上 ——
-                // 光看工具栏出现还不够，按钮接没接对才是关键
-                const swatches = mine ? [...mine.querySelectorAll(".fn-tb-swatch")] : [];
-                out.swatchCount = swatches.length;
-                if (swatches.length > 1) {
-                  swatches[1].dispatchEvent(new MouseEvent("click", { bubbles: true }));
-                  await wait(400);
-                  out.clickRedApplied = JSON.stringify(editor.document).includes('"textColor":"red"');
-                }
-                // 再点一下「高亮」那一排的第一个色块
-                if (swatches.length > 9) {
-                  const before = JSON.stringify(editor.document);
-                  swatches[9].dispatchEvent(new MouseEvent("click", { bubbles: true }));
-                  await wait(400);
-                  out.clickHighlightChanged = JSON.stringify(editor.document) !== before;
-                }
-              }
-            } catch (e) {
-              out.domSelectionError = String(e);
-            }
+          out.selectionMade = await select("paragraph", probeText);
+          out.ourToolbarShownOnDomSelection = !!toolbar();
+          out.ourToolbarButtons = toolbar()?.querySelectorAll("button").length ?? 0;
+          out.bnToolbarFoundOnDomSelection = !!document.querySelector(".bn-formatting-toolbar");
+          out.codeLanguageRowOnParagraph = !!button("代码块语言 python");
+          if (out.ourToolbarShownOnDomSelection) {
+            if (adjacentText) button("粗体")?.click();
+            button("文字红")?.click();
+            await wait(100);
+            out.clickRedApplied = button("文字红")?.getAttribute("aria-pressed") === "true";
+            button("高亮黄")?.click();
+            await wait(100);
+            out.clickHighlightChanged = button("高亮黄")?.getAttribute("aria-pressed") === "true";
           }
-
-          // 颜色进出 md 的完整往返：设色 → 导出 → 看 md 里有没有 → 再载回来 → 看还在不在
-          try {
-            const first = editor.document.find(
-              (b) => Array.isArray(b.content) && b.content.some((c) => c.type === "text")
-            );
-            const ic = first.content.find((c) => c.type === "text" && c.text.trim());
-            const half = Math.max(1, Math.floor(ic.text.length / 2));
-            const content = first.content.map((c) => {
-              if (c !== ic) return c;
-              return [
-                { type: "text", text: c.text.slice(0, half), styles: { ...c.styles } },
-                { type: "text", text: c.text.slice(half), styles: { ...c.styles, textColor: "red", backgroundColor: "yellow" } },
-              ];
-            }).flat();
-            editor.updateBlock(first.id, { content });
-            await wait(300);
-
-            const [doc, store] = withColorTokens(editor.document);
-            const raw = await editor.blocksToMarkdownLossy(doc);
-            const md = expandColorTokens(raw, store);
-            out.colorRoundTripTokenCount = store.length;
-            out.mdHasColorHtml = /<span style="color:#e03131/.test(md);
-            out.mdColorSample = (md.match(/<span[^>]*>[^<]*<\/span>/) || [""])[0];
-
-            // 再走一遍导入
-            const [back, store2] = extractColorTokens(md);
-            out.reimportTokenCount = store2.length;
-            const blocks = await editor.tryParseMarkdownToBlocks(back);
-            editor.replaceBlocks(editor.document, blocks);
-            if (store2.length) applyColorTokens(editor, store2);
-            await wait(300);
-            const hasRed = JSON.stringify(editor.document).includes('"textColor":"red"');
-            const hasYellow = JSON.stringify(editor.document).includes('"backgroundColor":"yellow"');
-            out.reimportRestoredColor = hasRed;
-            out.reimportRestoredHighlight = hasYellow;
-          } catch (e) {
-            out.colorRoundTripError = String(e);
+          if (adjacentText && await select("paragraph", adjacentText)) {
+            button("高亮绿")?.click();
           }
-
-          // 代码块语言能不能设上、md 围栏里带不带
-          try {
-            const b = editor.document[editor.document.length - 1];
-            editor.updateBlock(b.id, { type: "codeBlock", props: { language: "json" } });
-            await wait(250);
-            const [d2, s2] = withColorTokens(editor.document);
-            const md2 = expandColorTokens(await editor.blocksToMarkdownLossy(d2), s2);
-            out.codeFence = (md2.match(/```[a-zA-Z]*/) || [""])[0];
-            out.codeLangSet = JSON.stringify(editor.document).includes('"language":"json"');
-          } catch (e) {
-            out.codeLangError = String(e);
+          if (await select("codeBlock")) {
+            out.codeLanguageRowOnCodeBlock = !!button("代码块语言 python");
+            button("代码块语言 python")?.click();
+            await wait(100);
+            out.codeLangSet = !!document.querySelector('[data-content-type="codeBlock"][data-language="python"]');
           }
         } catch (e) {
           out.error = String(e);
         }
-        // 异步结果只能靠全局变量传出去 ——
-        // 这个 SDK 里 callAsyncJavaScript 是坏的（返回空），只能 evaluateJavaScript + 轮询
         window.__fnEditorProbe = JSON.stringify(out);
-        return window.__fnEditorProbe;
       },
 
       // 自检：跑一遍图片粘贴的完整链路
@@ -925,6 +916,7 @@ function App() {
       <BlockNoteView
         editor={editor}
         theme={dark ? "dark" : "light"}
+        formattingToolbar={false}
         onChange={emitChange}
       />
       <FnFormatToolbar editor={editor} />

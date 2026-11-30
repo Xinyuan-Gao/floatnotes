@@ -493,6 +493,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let manager = NoteWindowManager.shared
+        guard manager.openCount > 0 else { return .terminateNow }
+        manager.saveBeforeQuitting { saved in
+            sender.reply(toApplicationShouldTerminate: saved)
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         NoteStore.shared.flush()
         NoteStore.shared.rememberOpenNotes(NoteWindowManager.shared.openIDs)
@@ -862,10 +871,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
-        let url = NoteStore.shared.url(for: id)
-        NoteWindowManager.shared.close(id)
-        NSWorkspace.shared.recycle([url]) { _, _ in }
-        Self.log("[notes] 已删除 \(id)")
+        NoteWindowManager.shared.closeAfterSaving(id) { saved in
+            guard saved else { return }
+            let url = NoteStore.shared.url(for: id)
+            NSWorkspace.shared.recycle([url]) { _, _ in }
+            Self.log("[notes] 已删除 \(id)")
+        }
     }
 
     @objc private func toggleAll() { NoteWindowManager.shared.toggleAll() }
@@ -3945,13 +3956,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// 阶段23 · 富文本格式（文字颜色 / 高亮 / 代码块语言）
-    ///
-    /// 用户报「选中文字改不了颜色」「没法选文本框格式」。
-    /// 这条特别容易「看着没问题其实没存住」：Markdown 本身表达不了颜色，
-    /// BlockNote 的导出也会把颜色悄悄丢掉（实测 mdKeepsColor=false）。
-    /// 所以要一路验到「md 里到底有没有颜色、读回来还认不认」，
-    /// 只验「编辑器里变了色」是不够的。
+    /// 阶段23 · 点击格式工具栏，等待自动保存，再重开验证格式与原文。
     private func stage23() {
         guard !finished else { return }
         Self.log("[selftest] 阶段23 · 富文本格式（颜色 / 高亮 / 代码块语言）")
@@ -3960,14 +3965,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             problems.append("拿不到编辑器，无法验证富文本格式")
             finish(ok: false, reason: problems.joined(separator: "; ")); return
         }
-        ed.load(markdown: "# 格式自检\n\n这一段用来验证文字颜色和代码块语言。\n\n```json\n{\"a\":1}\n```\n")
+        let selectedText = "& < > 色彩自检"
+        let adjacentText = "普通前缀，"
+        ed.load(markdown: "段落。\(adjacentText)\(selectedText)\n\n```text\nprint(1)\n```\n")
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-            ed.evaluate("window.FloatNotes._editorProbe(); 'started'") { _ in
+            let selection = WebEditorView.jsString(selectedText)
+            let adjacent = WebEditorView.jsString(adjacentText)
+            ed.evaluate("window.FloatNotes._editorProbe(\(selection), \(adjacent)); 'started'") { _ in
                 let deadline = Date().addingTimeInterval(15)
                 var done = false
                 func poll() {
-                    guard !done else { return }
+                    guard !self.finished, !done else { return }
                     ed.evaluate("window.__fnEditorProbe || 'null'") { r in
                         let text = (r as? String) ?? "null"
                         if text == "null", Date() < deadline {
@@ -3975,7 +3984,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             return
                         }
                         done = true
-                        self.checkFormatProbe(text)
+                        self.checkFormatProbe(text, selectedText: selectedText, adjacentText: adjacentText)
                     }
                 }
                 poll()
@@ -3983,43 +3992,90 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func checkFormatProbe(_ json: String) {
-        func bail(_ why: String) {
-            problems.append(why)
-            finish(ok: false, reason: problems.joined(separator: "; "))
-        }
+    private func checkFormatProbe(_ json: String, selectedText: String, adjacentText: String) {
         guard let d = json.data(using: .utf8),
               let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
-            bail("格式自检拿不到结果：\(json.prefix(120))"); return
+            problems.append("格式自检拿不到结果：\(json.prefix(120))")
+            finish(ok: false, reason: problems.joined(separator: "; "))
+            return
         }
 
-        let mdHasColor = (o["mdHasColorHtml"] as? Bool) ?? false
-        let backColor = (o["reimportRestoredColor"] as? Bool) ?? false
-        let backHl = (o["reimportRestoredHighlight"] as? Bool) ?? false
-        let sample = (o["mdColorSample"] as? String) ?? ""
-        let fence = (o["codeFence"] as? String) ?? ""
-        let langSet = (o["codeLangSet"] as? Bool) ?? false
-        let toolbarShown = (o["ourToolbarShownOnDomSelection"] as? Bool) ?? false
-        let toolbarBtns = (o["ourToolbarButtons"] as? NSNumber)?.intValue ?? 0
-        let clickRed = (o["clickRedApplied"] as? Bool) ?? false
-
-        Self.log("[selftest] 工具栏：选中时出现=\(toolbarShown) 按钮数=\(toolbarBtns) 点红色块生效=\(clickRed)")
-        Self.log("[selftest] md 里的颜色写法 = \(sample)")
-        Self.log("[selftest] 颜色往返：md 有颜色=\(mdHasColor) 读回字色=\(backColor) 读回高亮=\(backHl)")
-        Self.log("[selftest] 代码块围栏 = 「\(fence)」语言写入=\(langSet)")
-
-        if !toolbarShown { problems.append("选中文字时格式工具栏不出现（用户就没地方选颜色）") }
-        if toolbarBtns < 20 { problems.append("格式工具栏按钮过少（\(toolbarBtns)）") }
-        if !clickRed { problems.append("点颜色按钮没有真的改到文字") }
-        // 这两条才是关键：Markdown 表达不了颜色，很容易编辑器里好看、存盘就没了
-        if !mdHasColor { problems.append("文字颜色没有写进 md（换别的编辑器打开就掉色）") }
-        if !backColor || !backHl { problems.append("颜色读回来丢了（存了个寂寞）") }
-        if !fence.hasPrefix("```") || fence == "```" {
-            problems.append("代码块没有带上语言（json/md/txt 就分不出来了）")
+        let toolbarChecks: [(String, Bool, String)] = [
+            ("ourToolbarShownOnDomSelection", true, "选中文字时自定义格式栏未显示"),
+            ("bnToolbarFoundOnDomSelection", false, "同时显示了 BlockNote 的格式栏"),
+            ("codeLanguageRowOnParagraph", false, "普通段落选字时显示了代码语言"),
+            ("codeLanguageRowOnCodeBlock", true, "代码块选字时未显示代码语言"),
+            ("clickRedApplied", true, "点红色字色没有生效"),
+            ("clickHighlightChanged", true, "点黄色高亮没有生效"),
+        ]
+        for (key, expected, message) in toolbarChecks where (o[key] as? Bool) != expected {
+            problems.append(message)
         }
-        if !langSet { problems.append("代码块语言设置没生效") }
+        Self.log("[selftest] 格式工具栏探针 = \(json)")
 
-        finish(ok: problems.isEmpty, reason: problems.joined(separator: "; "))
+        let colorSpan = #"<span style="color:#e03131;background-color:#ffec99">&amp; &lt; &gt; 色彩自检</span>"#
+        let adjacentSpan = "<span style=\"background-color:#b2f2bb\">\(adjacentText)</span>"
+        let codeFence = "```python\nprint(1)\n```"
+        let deadline = Date().addingTimeInterval(4)
+        func pollAutosave() {
+            guard !self.finished else { return }
+            // 直接读磁盘，等待 BlockNote onChange 经 Swift 防抖写入。
+            let markdown = NoteStore.shared.load(Self.selftestID)
+            let savedColor = markdown.contains(colorSpan) && markdown.contains(adjacentSpan)
+            let savedLanguage = markdown.contains(codeFence)
+            if savedColor && savedLanguage {
+                Self.log("[selftest] 自动保存:\n\(markdown)")
+                self.checkReopenedFormat(selectedText: selectedText, adjacentText: adjacentText)
+            } else if Date() < deadline {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: pollAutosave)
+            } else {
+                Self.log("[selftest] 格式自动保存内容:\n\(markdown)")
+                if !savedColor { self.problems.append("自动保存缺少字色、高亮或正确转义的文本") }
+                if !savedLanguage { self.problems.append("自动保存缺少 python 代码围栏") }
+                self.finish(ok: false, reason: self.problems.joined(separator: "; "))
+            }
+        }
+        pollAutosave()
+    }
+
+    private func checkReopenedFormat(selectedText: String, adjacentText: String) {
+        let manager = NoteWindowManager.shared
+        manager.close(Self.selftestID)
+        manager.open(Self.selftestID, focus: false)
+        guard let reopened = manager.editor(for: Self.selftestID) else {
+            problems.append("拿不到重开的格式自检编辑器")
+            finish(ok: false, reason: problems.joined(separator: "; "))
+            return
+        }
+
+        let script = """
+        (() => {
+          const root = document.querySelector('.bn-editor');
+          const text = \(WebEditorView.jsString(selectedText));
+          const adjacent = \(WebEditorView.jsString(adjacentText));
+          const red = root?.querySelector('[data-style-type="textColor"][data-value="red"]');
+          const yellow = root?.querySelector('[data-style-type="backgroundColor"][data-value="yellow"]');
+          const green = root?.querySelector('[data-style-type="backgroundColor"][data-value="green"]');
+          const python = root?.querySelector('[data-content-type="codeBlock"][data-language="python"] code');
+          return red?.textContent === text && yellow?.textContent === text &&
+            green?.textContent === adjacent && python?.textContent === 'print(1)';
+        })()
+        """
+        let deadline = Date().addingTimeInterval(5)
+        func pollReload() {
+            guard !self.finished else { return }
+            reopened.evaluate(script) { result in
+                let restored = (result as? Bool) ?? false
+                if !restored, Date() < deadline {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: pollReload)
+                    return
+                }
+                Self.log("[selftest] 重开后保留字色、高亮、原始字符和 python 语言 = \(restored)")
+                if !restored { self.problems.append("重开后格式或原始字符没有恢复") }
+                self.finish(ok: self.problems.isEmpty, reason: self.problems.joined(separator: "; "))
+            }
+        }
+        pollReload()
     }
 
     /// C. 图片在编辑器 ↔ md 之间的往返

@@ -27,6 +27,8 @@ final class WebEditorView: NSView {
 
     private var isReady = false
     private var pendingLoad: String?
+    private var closeSnapshot: (id: String, completions: [(Bool, String?) -> Void])?
+    private var acceptsChanges = true
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -115,6 +117,53 @@ final class WebEditorView: NSView {
 
     func setEditable(_ editable: Bool) {
         evaluate("void (window.FloatNotes && window.FloatNotes.setEditable(\(editable)));")
+    }
+
+    /// 先暂停编辑，再从 WebKit 取最终快照，包含尚未送达的自动保存内容。
+    func snapshotForClose(completion: @escaping (Bool, String?) -> Void) {
+        guard isReady else { completion(true, nil); return }
+        if closeSnapshot != nil {
+            closeSnapshot?.completions.append(completion)
+            return
+        }
+
+        let id = UUID().uuidString
+        closeSnapshot = (id, [completion])
+        // 本机 SDK 的 callAsyncJavaScript 无法回传结果，复用现有的消息通道。
+        webView.evaluateJavaScript("""
+        void (async () => {
+          const id = \(Self.jsString(id));
+          const send = (result) =>
+            window.webkit.messageHandlers.floatnotes.postMessage({ type: "closeSnapshot", id, ...result });
+          try {
+            window.FloatNotes.setEditable(false);
+            const markdown = await window.FloatNotes.flushForClose();
+            send({ markdown });
+          } catch (error) {
+            send({ error: String(error) });
+          }
+        })();
+        """) { [weak self] _, error in
+            if let error {
+                self?.finishCloseSnapshot(id, markdown: nil, error: error.localizedDescription)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            self?.finishCloseSnapshot(id, markdown: nil, error: "等待编辑器超时")
+        }
+    }
+
+    private func finishCloseSnapshot(_ id: String, markdown: String?, error: String?) {
+        guard let snapshot = closeSnapshot, snapshot.id == id else { return }
+        closeSnapshot = nil
+        if let error { onLog?("[editor] 关窗保存失败: \(error)") }
+        if error == nil { acceptsChanges = false }
+        for completion in snapshot.completions { completion(error == nil, markdown) }
+    }
+
+    func resumeEditingAfterCloseFailure() {
+        acceptsChanges = true
+        setEditable(true)
     }
 
     func setFontSize(_ size: Double) {
@@ -242,7 +291,13 @@ extension WebEditorView: WKScriptMessageHandler {
             }
 
         case "change":
-            onChange?(body["markdown"] as? String ?? "")
+            if acceptsChanges { onChange?(body["markdown"] as? String ?? "") }
+
+        case "closeSnapshot":
+            if let id = body["id"] as? String {
+                finishCloseSnapshot(id, markdown: body["markdown"] as? String,
+                                    error: body["error"] as? String)
+            }
 
         case "blankHover":
             onBlankHover?(body["blank"] as? Bool ?? false)
