@@ -54,6 +54,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let appMenu = NSMenu()
         appItem.submenu = appMenu
         appMenu.addItem(item("关于悬浮笔记", "orderFrontStandardAboutPanel:", ""))
+        let library = NSMenuItem(title: "📂  笔记目录", action: #selector(openNoteLibrary), keyEquivalent: "")
+        library.target = self
+        appMenu.addItem(library)
+        let settings = NSMenuItem(title: "设置…", action: #selector(openSettings), keyEquivalent: ",")
+        settings.target = self
+        appMenu.addItem(settings)
         appMenu.addItem(.separator())
         appMenu.addItem(item("隐藏悬浮笔记", "hide:", "h"))
         appMenu.addItem(.separator())
@@ -374,7 +380,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NoteWindowManager.shared.open(Self.selftestID, focus: false)
             runSelfTest()
         } else {
-            NoteWindowManager.shared.restoreSession()
+            if launchProbeOut != nil || cycleProbe != nil || Settings.shared.launchBehavior == "restore" {
+                Self.log("[launch] 恢复上次打开的笔记")
+                NoteWindowManager.shared.restoreSession()
+            } else {
+                Self.log("[launch] 打开笔记目录")
+                openNoteLibrary()
+            }
             if !Settings.shared.hasOnboarded {
                 Settings.shared.hasOnboarded = true
                 showOnboarding()
@@ -522,7 +534,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         NoteStore.shared.flush()
-        NoteStore.shared.rememberOpenNotes(NoteWindowManager.shared.openIDs)
     }
 
     private func showOnboarding() {
@@ -531,7 +542,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.informativeText = """
         菜单栏多了一个图标，屏幕边缘多了一个悬浮球。
 
-        · 点悬浮球 → 新建笔记；双击直接新建
+        · 从「笔记目录」搜索和打开笔记，双击悬浮球可直接新建
         · 在原文中选中文字，按 ⌥⌘E \(captureActionTitle)
         · 笔记窗口永远浮在最上层，切到全屏网页也盖不住它
         · 点笔记窗口打字不会打断你正在看的页面
@@ -595,6 +606,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+
+        let library = NSMenuItem(title: "📂  笔记目录", action: #selector(openNoteLibrary), keyEquivalent: "")
+        library.target = self
+        menu.addItem(library)
 
         let new = NSMenuItem(title: "＋  新建笔记", action: #selector(newNote), keyEquivalent: "n")
         new.keyEquivalentModifierMask = [.option, .command]
@@ -807,9 +822,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Self.log("[app] 激活策略 → \(Settings.shared.showInDock ? "regular（有 Dock 图标）" : "accessory（纯菜单栏）")")
     }
 
-    /// 点 Dock 图标、但一个窗口都没有时，打开今日笔记
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag { openTodayNote() }
+    /// 悬浮球也算系统可见窗口，只有可操作的主窗或笔记才阻止目录重开。
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows _: Bool) -> Bool {
+        if !sender.windows.contains(where: { $0.isVisible && ($0.canBecomeKey || $0.canBecomeMain) }) {
+            openNoteLibrary()
+        }
         return true
     }
 
@@ -904,11 +921,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
-        NoteWindowManager.shared.closeAfterSaving(id) { saved in
-            guard saved else { return }
-            let url = NoteStore.shared.url(for: id)
-            NSWorkspace.shared.recycle([url]) { _, _ in }
-            Self.log("[notes] 已删除 \(id)")
+        NoteWindowManager.shared.moveNoteToTrash(id) { result in
+            if case .failure(let error) = result {
+                CaptureToast.shared.show(error.localizedDescription, accent: .systemRed)
+            }
         }
     }
 
@@ -943,6 +959,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func openSettings() { SettingsWindowController.shared.show() }
 
+    @objc private func openNoteLibrary() {
+        NoteLibraryWindow.shared.show(openToday: { [weak self] in self?.openTodayNote() })
+    }
+
     @objc private func printPerf() {
         Self.log("[perf] \(Perf.report(windows: NoteWindowManager.shared.openCount))")
     }
@@ -956,9 +976,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func startWatchingNotes() {
         let w = NoteWatcher(path: NoteStore.shared.root.path)
         w.start { ids in
-            DispatchQueue.main.async {
-                NoteWindowManager.shared.reloadFromDisk(ids)
-            }
+            NoteWindowManager.shared.reloadFromDisk(ids)
+            NoteLibraryWindow.shared.reloadNotes()
         }
         watcher = w
         Self.log("[sync] 已监听 \(NoteStore.shared.root.path)")

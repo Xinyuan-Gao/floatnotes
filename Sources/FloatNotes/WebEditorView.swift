@@ -22,8 +22,10 @@ final class WebEditorView: NSView {
     var onReady: (() -> Void)?
     var onChange: ((String) -> Void)?
     var onLog: ((String) -> Void)?
+    var onTypographyChange: ((String?, Double?, Bool) -> Void)?
 
     private var isReady = false
+    private var formatBarVisible = false
     private var pendingLoad: String?
     private var closeSnapshot: (id: String, completions: [(Bool, String?) -> Void])?
     private var acceptsChanges = true
@@ -159,9 +161,35 @@ final class WebEditorView: NSView {
         for completion in snapshot.completions { completion(error == nil, markdown) }
     }
 
-    func resumeEditingAfterCloseFailure() {
+    func resumeEditing() {
         acceptsChanges = true
         setEditable(true)
+    }
+
+    func setFormatBarVisible(_ visible: Bool) {
+        formatBarVisible = visible
+        guard isReady else { return }
+        evaluate("void window.FloatNotes.setFormatBarVisible(\(visible));")
+    }
+
+    private static let fontOptions = FontCatalog.all.map { ["id": $0.key, "label": $0.label] }
+
+    func setNoteTypography(family: String, cssFamily: String, size: Double,
+                           inheritsFamily: Bool, inheritsSize: Bool) {
+        guard isReady else { return }
+        let settings: [String: Any] = [
+            "family": family, "size": size, "inheritsFamily": inheritsFamily,
+            "inheritsSize": inheritsSize, "fonts": Self.fontOptions
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: settings),
+              let json = String(data: data, encoding: .utf8) else { return }
+        evaluate("""
+        void (() => {
+            window.FloatNotes.setFontFamily(\(Self.jsString(cssFamily)));
+            window.FloatNotes.setFontSize(\(size));
+            window.FloatNotes.setNoteTypography(\(json));
+        })();
+        """)
     }
 
     func setFontSize(_ size: Double) {
@@ -282,6 +310,7 @@ extension WebEditorView: WKScriptMessageHandler {
         case "ready":
             isReady = true
             onLog?("[editor] ✓ 编辑器就绪")
+            setFormatBarVisible(formatBarVisible)
             onReady?()
             if let pending = pendingLoad {
                 pendingLoad = nil
@@ -290,6 +319,12 @@ extension WebEditorView: WKScriptMessageHandler {
 
         case "change":
             if acceptsChanges { onChange?(body["markdown"] as? String ?? "") }
+
+        case "typographyChange":
+            if acceptsChanges, closeSnapshot == nil {
+                onTypographyChange?(body["family"] as? String, body["size"] as? Double,
+                                    body["reset"] as? Bool == true)
+            }
 
         case "closeSnapshot":
             if let id = body["id"] as? String {

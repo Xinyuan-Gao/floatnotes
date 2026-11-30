@@ -81,7 +81,7 @@ function requestUpload(file) {
 }
 
 // ── 编辑器 ─────────────────────────────────────────────────
-// ── 文字颜色 / 高亮 ──────────────────────────────────────────
+// ── Markdown 的行内颜色、高亮与下划线 ───────────────────────
 //
 // Markdown 本身表达不了颜色，BlockNote 的 markdown 导出也会把颜色丢掉
 // （实测：设完 textColor 再 blocksToMarkdownLossy，输出里一点颜色信息都没有；
@@ -96,7 +96,7 @@ function requestUpload(file) {
 //
 // 实现上不去动 BlockNote 的序列化器（改不动，而且容易把结构搞坏），
 // 而是导出前把带色片段换成占位符、导出后把占位符换回 HTML 标签。
-// 结构仍然交给 BlockNote，我们只负责把颜色搬过去。
+// 结构仍然交给 BlockNote；颜色、高亮和它会丢弃的下划线由内联样式保留。
 
 const TEXT_COLORS = [
   ["default", "默认"], ["red", "红"], ["orange", "橙"], ["yellow", "黄"],
@@ -118,17 +118,17 @@ const HIGHLIGHT_HEX = {
   blue: "#a5d8ff", purple: "#eebefa", pink: "#fcc2d7", gray: "#e9ecef",
 };
 
-function colorTokenPrefix(source) {
-  let prefix = "FNCOLORTOKEN";
+function inlineTokenPrefix(source) {
+  let prefix = "FNSTYLETOKEN";
   while (source.includes(prefix)) prefix += "X";
   return prefix;
 }
 
-function colorTokenPattern(prefix) {
+function inlineTokenPattern(prefix) {
   return new RegExp(":" + prefix + "(\\d+)Z:", "g");
 }
 
-function colorToken(prefix, index) {
+function inlineToken(prefix, index) {
   // 和 span 标签一样用标点包住占位符，避免 Markdown 改写相邻的粗体和斜体。
   return ":" + prefix + index + "Z:";
 }
@@ -176,27 +176,27 @@ function mapStyledText(blocks, transform) {
   }
 }
 
-/// 导出前：把带色文字换成占位符，返回 [副本, 记录表]
-function withColorTokens(doc) {
+/// 导出前：用占位符保留 Markdown 原生不能表达的样式。
+function withInlineTokens(doc) {
   const store = [];
   const snapshot = JSON.stringify(doc);
   const clone = JSON.parse(snapshot);
-  const prefix = colorTokenPrefix(snapshot);
+  const prefix = inlineTokenPrefix(snapshot);
   mapStyledText(clone, (inline) => {
-    const { textColor, backgroundColor, ...styles } = inline.styles || {};
+    const { textColor, backgroundColor, underline, ...styles } = inline.styles || {};
     const fg = textColor === "default" ? undefined : textColor;
     const bg = backgroundColor === "default" ? undefined : backgroundColor;
-    if (!fg && !bg) return [inline];
-    store.push({ text: inline.text, textColor: fg, backgroundColor: bg });
-    return [{ ...inline, text: colorToken(prefix, store.length - 1), styles }];
+    if (!fg && !bg && !underline) return [inline];
+    store.push({ text: inline.text, textColor: fg, backgroundColor: bg, underline });
+    return [{ ...inline, text: inlineToken(prefix, store.length - 1), styles }];
   });
   return [clone, store, prefix];
 }
 
 /// 导出后：把占位符换成内联 HTML
-function expandColorTokens(md, store, prefix) {
+function expandInlineTokens(md, store, prefix) {
   if (!store.length) return md;
-  return md.replace(colorTokenPattern(prefix), (token, n) => {
+  return md.replace(inlineTokenPattern(prefix), (token, n) => {
     const e = store[Number(n)];
     if (!e) return token;
     const css = [];
@@ -204,15 +204,16 @@ function expandColorTokens(md, store, prefix) {
     if (e.backgroundColor) {
       css.push("background-color:" + (HIGHLIGHT_HEX[e.backgroundColor] || e.backgroundColor));
     }
+    if (e.underline) css.push("text-decoration:underline");
     // 不嵌套两层标签：一个 span 同时带前景和背景，导入时正则也好解析
     return '<span style="' + css.join(";") + '">' + escapeHtml(e.text) + "</span>";
   });
 }
 
 async function serializeMarkdown(editor) {
-  const [doc, store, prefix] = withColorTokens(editor.document);
+  const [doc, store, prefix] = withInlineTokens(editor.document);
   const markdown = await editor.blocksToMarkdownLossy(doc);
-  return expandColorTokens(markdown || "", store, prefix);
+  return expandInlineTokens(markdown || "", store, prefix);
 }
 
 const markdownParser = unified().use(remarkParse).use(remarkGfm).freeze();
@@ -234,10 +235,10 @@ function markdownCodeRanges(markdown) {
   return ranges;
 }
 
-/// 导入前：只把代码之外的颜色标签换回占位符。
-function extractColorTokens(md) {
+/// 导入前：只把代码之外的行内样式标签换回占位符。
+function extractInlineTokens(md) {
   const store = [];
-  const prefix = colorTokenPrefix(md);
+  const prefix = inlineTokenPrefix(md);
   if (!md.includes('<span style="')) return [md, store, prefix];
 
   const codeRanges = markdownCodeRanges(md);
@@ -256,18 +257,19 @@ function extractColorTokens(md) {
       const bg = /background-color:\s*([^;]+)/.exec(css)?.[1];
       const textColor = hexToName(fg, COLOR_HEX);
       const backgroundColor = hexToName(bg, HIGHLIGHT_HEX);
-      if (!textColor && !backgroundColor) return text;   // 认不出就只留文字
-      store.push({ text: unescapeHtml(text), textColor, backgroundColor });
-      return colorToken(prefix, store.length - 1);
+      const underline = /(?:^|;)\s*text-decoration(?:-line)?:\s*underline\s*(?:;|$)/i.test(css);
+      if (!textColor && !backgroundColor && !underline) return text;
+      store.push({ text: unescapeHtml(text), textColor, backgroundColor, underline });
+      return inlineToken(prefix, store.length - 1);
     }
   );
   return [out, store, prefix];
 }
 
-/// 载入之后：把正文里的占位符拆成「真文字 + 颜色样式」
-function applyColorTokens(blocks, store, prefix) {
+/// 载入后：还原文字和 Markdown 之外的行内样式。
+function applyInlineTokens(blocks, store, prefix) {
   if (!store.length) return;
-  const pattern = colorTokenPattern(prefix);
+  const pattern = inlineTokenPattern(prefix);
   mapStyledText(blocks, (inline) => {
     if (!inline.text?.includes(prefix)) return [inline];
     const fragments = [];
@@ -281,6 +283,7 @@ function applyColorTokens(blocks, store, prefix) {
       const styles = { ...inline.styles };
       if (entry.textColor) styles.textColor = entry.textColor;
       if (entry.backgroundColor) styles.backgroundColor = entry.backgroundColor;
+      if (entry.underline) styles.underline = true;
       fragments.push({ ...inline, text: entry.text, styles });
       last = match.index + match[0].length;
     }
@@ -304,6 +307,9 @@ const BLOCK_KINDS = [
   ["heading", "标题 1", { level: 1 }],
   ["heading", "标题 2", { level: 2 }],
   ["heading", "标题 3", { level: 3 }],
+  ["bulletListItem", "无序列表"],
+  ["numberedListItem", "有序列表"],
+  ["checkListItem", "待办"],
   ["quote", "引用"],
   ["codeBlock", "代码块"],
 ];
@@ -311,6 +317,196 @@ const BLOCK_KINDS = [
 // 代码块语言。markdown 的 ```json 围栏本来就带语言，是原生支持的。
 const CODE_LANGS = ["text", "json", "markdown", "javascript", "typescript",
                     "python", "bash", "sql", "yaml", "xml", "css", "go", "rust", "java"];
+
+function ColorSwatches({ style, labelPrefix, colors, palette, active, onSelect }) {
+  return colors.map(([name, label]) => {
+    const pressed = (active[style] ?? "default") === name;
+    return (
+      <button key={name} type="button" className={"fn-tb-swatch" + (pressed ? " on" : "")}
+              aria-label={labelPrefix + label} aria-pressed={pressed} title={labelPrefix + label}
+              style={{ "--swatch": palette[name] }}
+              onClick={() => onSelect(style, name)} />
+    );
+  });
+}
+
+function getCursorBlock(editor) {
+  try {
+    return editor.getTextCursorPosition()?.block ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function blockMatches(block, kind, props) {
+  return block?.type === kind && (kind !== "heading" || block.props.level === props.level);
+}
+
+function DockToolbar({ editor, dark, typography, onTypographyChange }) {
+  const [context, setContext] = useState({ block: null, active: {}, editable: true });
+  const [menu, setMenu] = useState(null);
+  const toolbarRef = useRef(null);
+  const update = useCallback(() => {
+    setContext({
+      block: getCursorBlock(editor),
+      active: editor.getActiveStyles(),
+      editable: editor.isEditable,
+    });
+  }, [editor]);
+
+  useEffect(() => {
+    update();
+    const tiptap = editor._tiptapEditor;
+    tiptap.on("transaction", update);
+    return () => tiptap.off("transaction", update);
+  }, [editor, update]);
+
+  useEffect(() => {
+    if (!menu) return;
+    const dismiss = (event) => {
+      if (!toolbarRef.current?.contains(event.target)) setMenu(null);
+    };
+    const escape = (event) => {
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      setMenu(null);
+    };
+    document.addEventListener("pointerdown", dismiss, true);
+    document.addEventListener("keydown", escape, true);
+    return () => {
+      document.removeEventListener("pointerdown", dismiss, true);
+      document.removeEventListener("keydown", escape, true);
+    };
+  }, [menu]);
+
+  const { block, active, editable } = context;
+  const { family, size, inheritsFamily, inheritsSize, fonts } = typography;
+  const fontLabel = fonts.find(({ id }) => id === family)?.label ?? "字体";
+  const activeKind = BLOCK_KINDS.find(([kind, , props]) => blockMatches(block, kind, props));
+  const language = block?.type === "codeBlock" ? (block.props.language || "text") : null;
+
+  const apply = (action) => {
+    if (!editor.isEditable) return;
+    editor.focus();
+    action();
+    update();
+  };
+
+  const applyAndClose = (action) => {
+    setMenu(null);
+    apply(action);
+  };
+
+  const chooseTypography = (change) => {
+    setMenu(null);
+    editor.focus();
+    onTypographyChange(change);
+  };
+
+  const changeSize = (delta) => {
+    const next = Math.min(26, Math.max(12, Math.round(size) + delta));
+    if (next !== size) chooseTypography({ size: next });
+  };
+
+  const popoverButton = (name, label, value, className = "") => (
+    <button type="button" className={"fn-dock-btn fn-dock-picker " + className}
+            aria-label={label} aria-expanded={menu === name} title={label}
+            disabled={!editable} onClick={() => setMenu((current) => current === name ? null : name)}>
+      <span>{value}</span><span className="fn-dock-chevron" aria-hidden="true" />
+    </button>
+  );
+  const choice = (label, selected, onClick) => (
+    <button key={label} type="button" className="fn-dock-option" aria-pressed={selected}
+            onClick={onClick}>
+      <span>{label}</span><span aria-hidden="true">{selected ? "✓" : ""}</span>
+    </button>
+  );
+
+  const formatDisabled = !editable || Boolean(language);
+  const colorMenu = menu === "textColor" || menu === "backgroundColor";
+
+  return (
+    <div ref={toolbarRef} className={"fn-dock" + (dark ? " dark" : "")}
+         role="toolbar" aria-label="字样与格式" onMouseDown={(event) => event.preventDefault()}>
+      <div className="fn-dock-group" role="group" aria-label="字体与字号">
+        {popoverButton("font", "字体", fontLabel, "fn-dock-font")}
+        <div className="fn-dock-size">
+          <button type="button" className="fn-dock-btn" aria-label="减小字号" title="减小字号"
+                  disabled={!editable || size <= 12} onClick={() => changeSize(-1)}>A−</button>
+          <output className="fn-dock-size-value" title={inheritsSize ? "字号跟随全局" : "当前笔记字号"}>{size}pt</output>
+          <button type="button" className="fn-dock-btn" aria-label="增大字号" title="增大字号"
+                  disabled={!editable || size >= 26} onClick={() => changeSize(1)}>A+</button>
+        </div>
+      </div>
+      <div className="fn-dock-group" role="group" aria-label="段落">
+        {popoverButton("block", "段落字样", activeKind?.[1] ?? "段落字样", "fn-dock-block")}
+        {language && popoverButton("language", "代码语言", language)}
+      </div>
+      <div className="fn-dock-group fn-dock-inline" role="group" aria-label="文字格式与色彩">
+        <div className="fn-dock-marks">
+          {INLINE_STYLES.map(([style, label, title]) => (
+            <button key={style} type="button" className="fn-dock-btn" data-style={style}
+                    aria-label={title} aria-pressed={!!active[style]} title={title}
+                    disabled={formatDisabled} onClick={() => apply(() => editor.toggleStyles({ [style]: true }))}>
+              {label}
+            </button>
+          ))}
+        </div>
+        <div className="fn-dock-color-pickers">
+          {[
+            ["textColor", "字色", COLOR_HEX], ["backgroundColor", "高亮", HIGHLIGHT_HEX],
+          ].map(([kind, label, palette]) => (
+            <button key={kind} type="button" className="fn-dock-btn fn-dock-picker"
+                    aria-label={label} aria-expanded={menu === kind} title={label}
+                    disabled={formatDisabled} onClick={() => setMenu(menu === kind ? null : kind)}>
+              <span className="fn-dock-color-icon" aria-hidden="true"
+                    style={{ "--sample": palette[active[kind]] }}>{kind === "textColor" ? "A" : "a"}</span>
+              <span>{label}</span><span className="fn-dock-chevron" aria-hidden="true" />
+            </button>
+          ))}
+        </div>
+      </div>
+      {menu && (
+        <div className={"fn-dock-popover" + (colorMenu ? " fn-dock-popover-colors" : "")}
+             role="group" aria-label={colorMenu ? (menu === "textColor" ? "字色选项" : "高亮选项") : "样式选项"}>
+          {menu === "font" && <>
+            {choice("跟随全局", inheritsFamily, () => chooseTypography({ family: "global" }))}
+            {fonts.map(({ id, label }) =>
+              choice(label, !inheritsFamily && family === id, () => chooseTypography({ family: id })))}
+            <div className="fn-dock-menu-separator" />
+            {choice("恢复全局默认", false, () => chooseTypography({ reset: true }))}
+          </>}
+          {menu === "block" && (
+            <div className="fn-dock-options">
+              {BLOCK_KINDS.map(([kind, label, props]) =>
+                choice(label, blockMatches(block, kind, props), () => applyAndClose(() => {
+                  const target = getCursorBlock(editor);
+                  if (target && !blockMatches(target, kind, props)) {
+                    editor.updateBlock(target, { type: kind, props });
+                  }
+                }))
+              )}
+            </div>
+          )}
+          {menu === "language" && language && (
+            <div className="fn-dock-options">
+              {CODE_LANGS.map((item) => choice(item, item === language, () => applyAndClose(() => {
+                const target = getCursorBlock(editor);
+                if (target?.type === "codeBlock") editor.updateBlock(target, { props: { language: item } });
+              })))}
+            </div>
+          )}
+          {colorMenu && (
+            <ColorSwatches style={menu} labelPrefix={menu === "textColor" ? "文字" : "高亮"}
+                           colors={menu === "textColor" ? TEXT_COLORS : HIGHLIGHT_COLORS}
+                           palette={menu === "textColor" ? COLOR_HEX : HIGHLIGHT_HEX} active={active}
+                           onSelect={(kind, value) => applyAndClose(() => editor.addStyles({ [kind]: value }))} />
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 
 function FnFormatToolbar({ editor }) {
   const [selection, setSelection] = useState(null);
@@ -361,20 +557,14 @@ function FnFormatToolbar({ editor }) {
     update();
   };
   const style = (s) => hold(() => editor.toggleStyles({ [s]: true }));
-  const setColor = (key, value) => hold(() => editor.addStyles({ [key]: value }));
+  const setColor = (key, value) => {
+    if (!editor.isEditable) return;
+    editor.addStyles({ [key]: value });
+    update();
+  };
   const setBlock = (kind, props) => hold(() => {
     const b = editor.getTextCursorPosition?.()?.block;
     if (b) editor.updateBlock(b, { type: kind, props: { ...(props || {}) } });
-  });
-
-  const swatches = (key, labelPrefix, colors, palette) => colors.map(([name, label]) => {
-    const pressed = (active[key] ?? "default") === name;
-    return (
-      <button key={name} className={"fn-tb-swatch" + (pressed ? " on" : "")}
-              aria-pressed={pressed} title={labelPrefix + label}
-              style={{ background: palette[name] || "transparent" }}
-              onClick={setColor(key, name)} />
-    );
   });
 
   return (
@@ -388,17 +578,19 @@ function FnFormatToolbar({ editor }) {
                   aria-pressed={!!active[key]} title={title} onClick={style(key)}>{label}</button>
         ))}
         <span className="fn-tb-sep" />
-        {BLOCK_KINDS.map(([kind, label, props]) => (
+        {BLOCK_KINDS.filter(([kind]) => !kind.endsWith("ListItem")).map(([kind, label, props]) => (
           <button key={label} className="fn-tb-btn fn-tb-wide"
                   onClick={setBlock(kind, props)} title={"转为" + label}>{label}</button>
         ))}
       </div>
       <div className="fn-tb-row fn-tb-colors">
         <span className="fn-tb-label">字色</span>
-        {swatches("textColor", "文字", TEXT_COLORS, COLOR_HEX)}
+        <ColorSwatches style="textColor" labelPrefix="文字" colors={TEXT_COLORS}
+                       palette={COLOR_HEX} active={active} onSelect={setColor} />
         <span className="fn-tb-sep" />
         <span className="fn-tb-label">高亮</span>
-        {swatches("backgroundColor", "高亮", HIGHLIGHT_COLORS, HIGHLIGHT_HEX)}
+        <ColorSwatches style="backgroundColor" labelPrefix="高亮" colors={HIGHLIGHT_COLORS}
+                       palette={HIGHLIGHT_HEX} active={active} onSelect={setColor} />
       </div>
       {codeBlock && (
         <div className="fn-tb-row">
@@ -424,7 +616,10 @@ function App() {
   // "auto" | "light" | "dark" —— Swift 可以通过 window.FloatNotes.setTheme() 覆盖
   const [themeMode, setThemeMode] = useState("auto");
   const dark = themeMode === "auto" ? systemDark : themeMode === "dark";
-  const rootRef = useRef(null);
+  const [formatBarVisible, setFormatBarVisible] = useState(false);
+  const [typography, setTypography] = useState({
+    family: "system", size: 16, inheritsFamily: true, inheritsSize: true, fonts: [],
+  });
   const saveRevision = useRef(0);
   const postedRevision = useRef(0);
   const loading = useRef(false);
@@ -463,11 +658,11 @@ function App() {
         if (!markdown?.trim()) return;
         loadInFlight.current = loadInFlight.current.then(async () => {
           try {
-            // 恢复颜色后再更新编辑器，避免自动保存中间的占位符。
-            const [withTokens, store, prefix] = extractColorTokens(markdown);
+            // 还原样式后再更新编辑器，避免自动保存中间的占位符。
+            const [withTokens, store, prefix] = extractInlineTokens(markdown);
             const blocks = await editor.tryParseMarkdownToBlocks(withTokens);
             if (blocks?.length) {
-              applyColorTokens(blocks, store, prefix);
+              applyInlineTokens(blocks, store, prefix);
               // 读取磁盘不是本地编辑，不应触发回写或标成待保存。
               loading.current = true;
               try {
@@ -476,7 +671,7 @@ function App() {
                 loading.current = false;
               }
               log("已载入 " + blocks.length + " 个块"
-                  + (store.length ? "（含 " + store.length + " 处颜色）" : ""));
+                  + (store.length ? "（含 " + store.length + " 处行内样式）" : ""));
             }
           } catch (e) {
             log("载入失败: " + e);
@@ -510,6 +705,12 @@ function App() {
         if (Number.isFinite(n) && n >= 8 && n <= 48) {
           document.documentElement.style.setProperty("--fn-font-size", n + "px");
         }
+      },
+      setFormatBarVisible(visible) {
+        setFormatBarVisible(Boolean(visible));
+      },
+      setNoteTypography(value) {
+        setTypography(value);
       },
       // 笔记背景图。key 是 BackgroundCatalog 里的文件名（不含扩展名），
       // "none" 表示不要背景。isDark 决定用深护罩还是浅护罩。
@@ -897,15 +1098,30 @@ function App() {
     return () => window.removeEventListener("fn-theme", h);
   }, []);
 
+  const changeTypography = (change) => {
+    // 先更新本地数值，快速连续点字号时每次都会生效，Swift 回传最终有效设置。
+    setTypography((current) => ({
+      ...current,
+      ...(change.size !== undefined ? { size: change.size, inheritsSize: false } : {}),
+      ...(change.family ? {
+        family: change.family === "global" ? current.family : change.family,
+        inheritsFamily: change.family === "global",
+      } : {}),
+    }));
+    post({ type: "typographyChange", ...change });
+  };
+
   return (
-    <div ref={rootRef} style={{ height: "100%" }}>
+    <div className="fn-app">
+      {formatBarVisible && <DockToolbar editor={editor} dark={dark} typography={typography}
+                                         onTypographyChange={changeTypography} />}
       <BlockNoteView
         editor={editor}
         theme={dark ? "dark" : "light"}
         formattingToolbar={false}
         onChange={emitChange}
       />
-      <FnFormatToolbar editor={editor} />
+      {!formatBarVisible && <FnFormatToolbar editor={editor} />}
     </div>
   );
 }

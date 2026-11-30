@@ -15,6 +15,7 @@ final class Settings {
             "showFloatingBall": true,
             "ballEdge": "right",
             "launchAtLogin": false,
+            "launchBehavior": "library",
             "collapseOnLaunch": true,
             "noteFontSize": 16.0,
             "noteFontFamily": "system",
@@ -61,6 +62,12 @@ final class Settings {
 
     // MARK: - 启动行为
 
+    /// "library" 打开笔记目录，"restore" 恢复上次打开的笔记。
+    var launchBehavior: String {
+        get { d.string(forKey: "launchBehavior") == "restore" ? "restore" : "library" }
+        set { d.set(newValue == "restore" ? "restore" : "library", forKey: "launchBehavior"); notify() }
+    }
+
     var collapseOnLaunch: Bool {
         get { d.bool(forKey: "collapseOnLaunch") }
         set { d.set(newValue, forKey: "collapseOnLaunch"); notify() }
@@ -89,6 +96,49 @@ final class Settings {
     var noteFontFamily: String {
         get { d.string(forKey: "noteFontFamily") ?? "system" }
         set { d.set(newValue, forKey: "noteFontFamily"); notify() }
+    }
+
+    func ownFontFamily(for id: String) -> String? {
+        d.string(forKey: "fontFamily.\(id)")
+    }
+
+    func fontFamily(for id: String) -> String {
+        ownFontFamily(for: id) ?? noteFontFamily
+    }
+
+    func setFontFamily(_ family: String?, for id: String) {
+        if let family, !FontCatalog.all.contains(where: { $0.key == family }) { return }
+        d.set(family, forKey: "fontFamily.\(id)")
+        notify()
+    }
+
+    func ownFontSize(for id: String) -> Double? {
+        d.object(forKey: "fontSize.\(id)") as? Double
+    }
+
+    func fontSize(for id: String) -> Double {
+        ownFontSize(for: id) ?? noteFontSize
+    }
+
+    func setFontSize(_ size: Double?, for id: String) {
+        if let size, !size.isFinite { return }
+        d.set(size.map { min(max($0, 12), 26) }, forKey: "fontSize.\(id)")
+        notify()
+    }
+
+    func resetTypography(for id: String) {
+        d.removeObject(forKey: "fontFamily.\(id)")
+        d.removeObject(forKey: "fontSize.\(id)")
+        notify()
+    }
+
+    /// 改名时把原笔记的单篇外观带到新文件名。
+    func migrateNoteAppearance(from oldID: String, to newID: String) {
+        for prefix in ["fontFamily", "fontSize", "bg", "theme", "opacity"] {
+            let oldKey = "\(prefix).\(oldID)"
+            d.set(d.object(forKey: oldKey), forKey: "\(prefix).\(newID)")
+            d.removeObject(forKey: oldKey)
+        }
     }
 
     // MARK: - 划词捕获行为

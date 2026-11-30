@@ -26,9 +26,10 @@ final class NotePanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 
-    let noteID: String
+    private(set) var noteID: String
     private let header = NoteHeaderView(frame: .zero)
     private(set) var editorView: WebEditorView?
+    private(set) var isFormatBarOpen = false
 
     private static let expandedMinimum = NSSize(width: 280, height: 180)
     static let collapsedHeight: CGFloat = 30
@@ -81,6 +82,20 @@ final class NotePanel: NSPanel {
         editor.isHidden = isCollapsed
         content.addSubview(editor, positioned: .below, relativeTo: header)
         initialFirstResponder = editor.webView
+        editor.setFormatBarVisible(isFormatBarOpen && !isCollapsed)
+    }
+
+    func updateNoteID(_ id: String) {
+        noteID = id
+        title = id
+        header.updateTitle(id)
+    }
+
+    func toggleFormatBar() {
+        guard !isCollapsed else { return }
+        isFormatBarOpen.toggle()
+        editorView?.setFormatBarVisible(isFormatBarOpen)
+        header.updateControls()
     }
 
     func updateHeaderAppearance(theme: String, isDarkBackground: Bool?) {
@@ -126,6 +141,7 @@ final class NotePanel: NSPanel {
             expandedFrame = expanded
             expandedMaximumSize = maxSize
             isCollapsed = true
+            editorView?.setFormatBarVisible(false)
             editorView?.isHidden = true
             minSize = NSSize(width: 160, height: Self.collapsedHeight)
             maxSize = NSSize(width: maxSize.width, height: Self.collapsedHeight)
@@ -141,6 +157,7 @@ final class NotePanel: NSPanel {
             expandedFrame = nil
             expandedMaximumSize = nil
             editorView?.isHidden = false
+            editorView?.setFormatBarVisible(isFormatBarOpen)
         }
         header.updateControls()
     }
@@ -171,6 +188,7 @@ final class NotePanel: NSPanel {
 private final class NoteHeaderView: NSView {
     private weak var panel: NotePanel?
     private let titleLabel = NSTextField(labelWithString: "")
+    private let formatBarButton = NoteHeaderButton()
     private let pinButton = NoteHeaderButton()
     private let collapseButton = NoteHeaderButton()
     private var dragOrigin: (pointer: NSPoint, window: NSPoint)?
@@ -178,18 +196,22 @@ private final class NoteHeaderView: NSView {
 
     func configure(for panel: NotePanel) {
         self.panel = panel
-        titleLabel.stringValue = panel.noteID
-        titleLabel.toolTip = panel.noteID
+        updateTitle(panel.noteID)
         titleLabel.font = .systemFont(ofSize: 12, weight: .medium)
         titleLabel.lineBreakMode = .byTruncatingTail
         addSubview(titleLabel)
 
+        formatBarButton.target = self
+        formatBarButton.action = #selector(toggleFormatBar)
+        formatBarButton.setButtonType(.toggle)
+        formatBarButton.refusesFirstResponder = true
+        formatBarButton.setSymbol("textformat", label: "字样与格式栏")
         pinButton.target = self
         pinButton.action = #selector(togglePin)
         pinButton.setButtonType(.toggle)
         collapseButton.target = self
         collapseButton.action = #selector(toggleCollapse)
-        for button in [pinButton, collapseButton] {
+        for button in [formatBarButton, pinButton, collapseButton] {
             button.isBordered = false
             button.imagePosition = .imageOnly
             addSubview(button)
@@ -197,10 +219,18 @@ private final class NoteHeaderView: NSView {
         updateControls()
     }
 
+    func updateTitle(_ title: String) {
+        titleLabel.stringValue = title
+        titleLabel.toolTip = title
+    }
+
     func updateControls() {
         guard let panel else { return }
         let pinned = panel.isPinnedOnTop
         let collapsed = panel.isCollapsed
+        formatBarButton.state = panel.isFormatBarOpen && !collapsed ? .on : .off
+        formatBarButton.contentTintColor = formatBarButton.state == .on ? .controlAccentColor : .secondaryLabelColor
+        formatBarButton.isEnabled = !collapsed
         pinButton.setSymbol(pinned ? "pin.fill" : "pin", label: pinned ? "取消置顶" : "置顶")
         pinButton.state = pinned ? .on : .off
         pinButton.contentTintColor = pinned ? .controlAccentColor : .secondaryLabelColor
@@ -218,9 +248,10 @@ private final class NoteHeaderView: NSView {
         collapseButton.frame = NSRect(x: bounds.width - trailing - buttonWidth, y: y,
                                       width: buttonWidth, height: height)
         pinButton.frame = collapseButton.frame.offsetBy(dx: -buttonWidth, dy: 0)
+        formatBarButton.frame = pinButton.frame.offsetBy(dx: -buttonWidth, dy: 0)
         let leading: CGFloat = 33      // 给系统关闭按钮留出空间
         titleLabel.frame = NSRect(x: leading, y: (bounds.height - 16) / 2,
-                                  width: max(0, pinButton.frame.minX - leading - 6), height: 16)
+                                  width: max(0, formatBarButton.frame.minX - leading - 6), height: 16)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -286,6 +317,8 @@ private final class NoteHeaderView: NSView {
     }
 
     @objc private func toggleCollapse() { panel?.toggleCollapse() }
+
+    @objc private func toggleFormatBar() { panel?.toggleFormatBar() }
 }
 
 private final class NoteHeaderButton: NSButton {

@@ -11,13 +11,14 @@ final class NoteWatcher {
     private let path: String
     private let queue = DispatchQueue(label: "com.xy.floatnotes.watcher")
     private var debounce: DispatchWorkItem?
+    private var pendingPaths: Set<String> = []
     private var onExternalChange: ((Set<String>) -> Void)?
 
     /// 自己写盘的静默期
     private let selfWriteGrace: TimeInterval = 2.0
 
     init(path: String) {
-        self.path = path
+        self.path = Self.canonicalPath(path)
     }
 
     func start(onExternalChange: @escaping (Set<String>) -> Void) {
@@ -87,27 +88,48 @@ final class NoteWatcher {
     // MARK: - 事件处理
 
     private func handle(paths: [String]) {
-        // 只关心 .md
-        let mdPaths = paths.filter { $0.hasSuffix(".md") }
+        // 只关心目录根部的笔记，合并一批同步事件中的不同文件。
+        let mdPaths = paths.filter {
+            guard $0.hasSuffix(".md") else { return false }
+            let directory = ($0 as NSString).deletingLastPathComponent
+            return directory == path || Self.canonicalPath(directory) == path
+        }
         guard !mdPaths.isEmpty else { return }
 
-        // 过滤掉自己刚写的
-        let now = Date()
-        let external = mdPaths.filter { p in
-            guard let when = NoteStore.shared.lastSelfWrite(for: p) else { return true }
-            return now.timeIntervalSince(when) > selfWriteGrace
-        }
-        guard !external.isEmpty else { return }
-
-        let ids = Set(external.map {
-            URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent
-        })
-
+        pendingPaths.formUnion(mdPaths)
         debounce?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            self?.onExternalChange?(ids)
+            guard let self else { return }
+            let pending = self.pendingPaths
+            self.pendingPaths.removeAll()
+            DispatchQueue.main.async { [weak self] in
+                self?.reportExternalChanges(in: pending)
+            }
         }
         debounce = work
         queue.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    private func reportExternalChanges(in paths: Set<String>) {
+        let store = NoteStore.shared
+        let now = Date()
+        let ids = Set(paths.compactMap { path -> String? in
+            let url = URL(fileURLWithPath: path)
+            let id = url.deletingPathExtension().lastPathComponent
+            if let written = store.lastSelfWrite(for: store.url(for: id).path),
+               now.timeIntervalSince(written) <= selfWriteGrace,
+               let saved = store.lastWrittenContent(id),
+               let disk = try? String(contentsOf: url, encoding: .utf8), saved == disk {
+                return nil
+            }
+            return id
+        })
+        if !ids.isEmpty { onExternalChange?(ids) }
+    }
+
+    private static func canonicalPath(_ path: String) -> String {
+        guard let resolved = realpath(path, nil) else { return path }
+        defer { free(resolved) }
+        return String(cString: resolved)
     }
 }

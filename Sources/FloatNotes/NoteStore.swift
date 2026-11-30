@@ -1,10 +1,12 @@
 import AppKit
+import Darwin
 
 /// 极简笔记存储：以 Markdown 为唯一真源，落盘到 ~/Documents/悬浮笔记/。
 /// 写盘采用「临时文件 + 原子替换」，避免崩溃写坏文件。
 final class NoteStore {
 
     static let shared = NoteStore()
+    static let didChange = Notification.Name("FloatNotesStoreDidChange")
 
     let root: URL
     let attachmentsDir: URL
@@ -141,11 +143,92 @@ final class NoteStore {
         return writeNow(id, merged)
     }
 
-    // MARK: - 删除
+    // MARK: - 改名和删除
+
+    enum FileChangeError: LocalizedError {
+        case invalidName
+        case exists(String)
+        case missing(String)
+        case unsaved(String)
+        case busy(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidName: return "请输入有效的笔记名称。名称不能为空、以点开头，或包含斜杠、冒号等非法字符。"
+            case .exists(let id): return "已存在名为「\(id)」的笔记。"
+            case .missing(let id): return "找不到「\(id)」的笔记文件。"
+            case .unsaved(let id): return "「\(id)」的最新内容尚未保存，请重试。"
+            case .busy(let id): return "「\(id)」正在处理文件操作，请稍后重试。"
+            }
+        }
+    }
+
+    func validatedRenameID(_ name: String) throws -> String {
+        let id = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let invalidCharacters = CharacterSet.controlCharacters
+            .union(CharacterSet(charactersIn: "/:\\"))
+        guard !id.isEmpty, !id.hasPrefix("."), id.rangeOfCharacter(from: invalidCharacters) == nil else {
+            throw FileChangeError.invalidName
+        }
+        return id
+    }
+
+    @discardableResult
+    func rename(_ oldID: String, to name: String) throws -> String {
+        let newID = try validatedRenameID(name)
+        let source = try existingNoteURL(for: oldID)
+        guard oldID != newID else { return oldID }
+        guard !hasPendingWrite(newID) else { throw FileChangeError.exists(newID) }
+        guard flushPendingWrite(for: oldID) else { throw FileChangeError.unsaved(oldID) }
+
+        let target = url(for: newID)
+        // 在同一目录内原子改名，允许仅调整大小写，且目的文件即便刚被同步创建也不会被覆盖。
+        guard renamex_np(source.path, target.path, UInt32(RENAME_EXCL)) == 0 else {
+            let code = errno
+            if code == EEXIST { throw FileChangeError.exists(newID) }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code),
+                          userInfo: [NSFilePathErrorKey: target.path])
+        }
+
+        Settings.shared.migrateNoteAppearance(from: oldID, to: newID)
+        let defaults = UserDefaults.standard
+        defaults.set(defaults.object(forKey: "frame.\(oldID)"), forKey: "frame.\(newID)")
+        defaults.removeObject(forKey: "frame.\(oldID)")
+        openNoteIDs = openNoteIDs.map { $0 == oldID ? newID : $0 }
+        lastWritten[newID] = lastWritten.removeValue(forKey: oldID)
+        let now = Date()
+        selfWrites[source.path] = now
+        selfWrites[target.path] = now
+        notifyChanged()
+        return newID
+    }
+
+    func moveToTrash(_ id: String) throws {
+        let target = try existingNoteURL(for: id)
+        guard flushPendingWrite(for: id) else { throw FileChangeError.unsaved(id) }
+        try FileManager.default.trashItem(at: target, resultingItemURL: nil)
+        lastWritten.removeValue(forKey: id)
+        openNoteIDs = openNoteIDs.filter { $0 != id }
+        notifyChanged()
+    }
+
+    private func existingNoteURL(for id: String) throws -> URL {
+        let file = url(for: id)
+        guard !id.isEmpty, !id.contains("/"), !id.contains("\0"),
+              let value = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              value.isRegularFile == true, value.isSymbolicLink != true else {
+            throw FileChangeError.missing(id)
+        }
+        return file
+    }
 
     func delete(_ id: String) {
-        try? FileManager.default.removeItem(at: url(for: id))
         dirty.removeValue(forKey: id)
+        if (try? FileManager.default.removeItem(at: url(for: id))) != nil { notifyChanged() }
+    }
+
+    private func notifyChanged() {
+        NotificationCenter.default.post(name: Self.didChange, object: self)
     }
 
     // MARK: - 图片路径的两种形态
@@ -285,12 +368,13 @@ final class NoteStore {
     private func writeNow(_ id: String, _ text: String) -> Bool {
         let dest = url(for: id)
         let tmp = dest.deletingLastPathComponent()
-            .appendingPathComponent(".\(id).\(UUID().uuidString).tmp")
+            .appendingPathComponent(".floatnotes-\(UUID().uuidString).tmp")
         do {
             try text.write(to: tmp, atomically: false, encoding: .utf8)
             _ = try FileManager.default.replaceItemAt(dest, withItemAt: tmp)
             selfWrites[dest.path] = Date()
             lastWritten[id] = text
+            notifyChanged()
             return true
         } catch {
             try? FileManager.default.removeItem(at: tmp)
@@ -347,7 +431,7 @@ final class NoteStore {
     func newNoteID() -> String {
         let f = DateFormatter()
         f.dateFormat = "yyyyMMdd-HHmmss"
-        return "笔记-\(f.string(from: Date()))"
+        return uniqueNoteID(base: "笔记-\(f.string(from: Date()))")
     }
 
     // MARK: - 窗口位置记忆

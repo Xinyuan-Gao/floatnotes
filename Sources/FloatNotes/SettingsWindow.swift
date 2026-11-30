@@ -10,6 +10,7 @@ final class SettingsModel: ObservableObject {
     @Published var coverMenuBar: Bool        { didSet { Settings.shared.coverMenuBar = coverMenuBar } }
     @Published var showFloatingBall: Bool    { didSet { Settings.shared.showFloatingBall = showFloatingBall } }
     @Published var ballEdge: String          { didSet { Settings.shared.ballEdge = ballEdge } }
+    @Published var launchBehavior: String   { didSet { Settings.shared.launchBehavior = launchBehavior } }
     @Published var collapseOnLaunch: Bool    { didSet { Settings.shared.collapseOnLaunch = collapseOnLaunch } }
     @Published var launchAtLogin: Bool       { didSet { Settings.shared.launchAtLogin = launchAtLogin } }
     @Published var noteFontSize: Double      { didSet { Settings.shared.noteFontSize = noteFontSize } }
@@ -25,6 +26,7 @@ final class SettingsModel: ObservableObject {
         coverMenuBar = s.coverMenuBar
         showFloatingBall = s.showFloatingBall
         ballEdge = s.ballEdge
+        launchBehavior = s.launchBehavior
         collapseOnLaunch = s.collapseOnLaunch
         launchAtLogin = s.launchAtLogin
         noteFontSize = s.noteFontSize
@@ -92,21 +94,30 @@ struct SettingsView: View {
                     Text(model.launchAtLoginNote)
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                Toggle("启动时收起全部笔记", isOn: $model.collapseOnLaunch)
-                Text("避免上次留下的窗口铺满屏幕。随时可以用 ⌥⌘H 或 ⌥⌘R 展开。")
-                    .font(.caption).foregroundStyle(.secondary)
+                Picker("启动后", selection: $model.launchBehavior) {
+                    Text("打开笔记目录").tag("library")
+                    Text("恢复上次打开的笔记").tag("restore")
+                }
+                if model.launchBehavior == "restore" {
+                    Toggle("启动时收起全部笔记", isOn: $model.collapseOnLaunch)
+                    Text("恢复的笔记先收成细条，随时可以用 ⌥⌘R 展开。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("启动后在目录中选择要打开的笔记，上次的悬浮窗不会自动铺开。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             } header: {
                 Label("启动", systemImage: "power")
             }
 
             Section {
                 HStack {
-                    Text("正文字号")
+                    Text("默认正文字号")
                     Slider(value: $model.noteFontSize, in: 12...26, step: 1)
                     Text("\(Int(model.noteFontSize)) pt")
                         .monospacedDigit().frame(width: 44, alignment: .trailing)
                 }
-                Picker("正文字体", selection: $model.noteFontFamily) {
+                Picker("默认正文字体", selection: $model.noteFontFamily) {
                     ForEach(FontCatalog.all, id: \.key) { f in
                         Text(f.label).tag(f.key)
                     }

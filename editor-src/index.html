@@ -19,6 +19,7 @@
         overflow: hidden;
       }
       body { background: transparent; }
+      .fn-app { display: flex; flex-direction: column; height: 100%; }
 
       /* ── 笔记背景 ────────────────────────────────────────
          图片铺满窗口，上面压一层很淡的护罩保证正文对比度。
@@ -52,9 +53,11 @@
 
       /* 收紧内边距，更适合小窗；同时由它承担滚动 */
       .bn-container {
-        height: 100%;
+        flex: 1 1 0;
+        min-height: 0;
         overflow-y: auto;
         overflow-x: hidden;
+        background-color: var(--bn-colors-editor-background);
       }
 
       /* ★ 必须覆盖 BlockNote 自己的 .bn-default-styles ——
@@ -99,6 +102,164 @@
       ::-webkit-scrollbar-thumb:hover { background: rgba(128, 128, 128, 0.55); }
       ::-webkit-scrollbar-track { background: transparent; }
 
+      .fn-dock {
+        --surface: #f7f8fa;
+        --menu: #fff;
+        --text: #22262d;
+        --muted: #505a6a;
+        --line: #dce0e7;
+        --hover: #e9edf4;
+        --selected: #dceafe;
+        --selected-text: #174286;
+        --focus: #3178d7;
+        position: relative;
+        z-index: 10;
+        flex: none;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 4px 7px;
+        padding: 5px 8px;
+        border-bottom: 1px solid var(--line);
+        background: var(--surface);
+        color: var(--text);
+        font: 12px/1.2 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+        box-sizing: border-box;
+      }
+      .fn-dock.dark {
+        --surface: #23262b;
+        --menu: #282c33;
+        --text: #f0f2f6;
+        --muted: #b5bfce;
+        --line: #424954;
+        --hover: #363e4a;
+        --selected: #344c75;
+        --selected-text: #e0ebff;
+        --focus: #87b5ff;
+      }
+      .fn-dock-group, .fn-dock-size, .fn-dock-marks, .fn-dock-color-pickers {
+        display: flex;
+        align-items: center;
+      }
+      .fn-dock-group { gap: 4px; }
+      .fn-dock-inline { gap: 6px; }
+      .fn-dock-marks { gap: 1px; }
+      .fn-dock-color-pickers { gap: 3px; }
+      .fn-dock-size {
+        border: 1px solid var(--line);
+        border-radius: 5px;
+      }
+      .fn-dock-btn, .fn-dock-option {
+        color: inherit;
+        background: transparent;
+        border: 0;
+        font: inherit;
+        cursor: pointer;
+      }
+      .fn-dock-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 4px;
+        min-width: 23px;
+        min-height: 24px;
+        padding: 0 4px;
+        border-radius: 4px;
+        white-space: nowrap;
+      }
+      .fn-dock-btn:not(:disabled):hover, .fn-dock-option:hover { background: var(--hover); }
+      .fn-dock-btn[aria-pressed="true"], .fn-dock-btn[aria-expanded="true"],
+      .fn-dock-option[aria-pressed="true"] {
+        background: var(--selected);
+        color: var(--selected-text);
+      }
+      .fn-dock button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+      .fn-dock-btn:disabled { opacity: 0.45; cursor: default; }
+      .fn-dock-size-value {
+        min-width: 31px;
+        text-align: center;
+        font-variant-numeric: tabular-nums;
+        color: var(--muted);
+        user-select: none;
+      }
+      .fn-dock-picker { padding-inline: 6px; border: 1px solid var(--line); }
+      .fn-dock-picker > span:first-child {
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .fn-dock-font { justify-content: space-between; width: 83px; }
+      .fn-dock-block { justify-content: space-between; width: 84px; }
+      .fn-dock-chevron {
+        width: 5px;
+        height: 5px;
+        margin: -2px 1px 0 1px;
+        flex: none;
+        border: solid currentColor;
+        border-width: 0 1px 1px 0;
+        transform: rotate(45deg);
+      }
+      .fn-dock-marks [data-style="bold"] { font-weight: 700; }
+      .fn-dock-marks [data-style="italic"] { font-style: italic; }
+      .fn-dock-marks [data-style="underline"] { text-decoration: underline; }
+      .fn-dock-marks [data-style="strike"] { text-decoration: line-through; }
+      .fn-dock-marks [data-style="code"] { font-family: Menlo, monospace; font-size: 11px; }
+      .fn-dock-color-icon {
+        font-size: 10px;
+        font-weight: 700;
+        line-height: 12px;
+        text-align: center;
+        min-width: 10px;
+        border-bottom: 2px solid var(--sample, currentColor);
+      }
+      .fn-dock-color-pickers button:last-child .fn-dock-color-icon {
+        background: var(--sample, transparent);
+        border-color: transparent;
+        border-radius: 2px;
+      }
+      .fn-dock-color-pickers button:last-child .fn-dock-color-icon[style]:not([style=""]) {
+        color: #262626;
+      }
+      .fn-dock-popover {
+        position: absolute;
+        top: calc(100% + 4px);
+        left: 8px;
+        z-index: 1;
+        box-sizing: border-box;
+        max-width: calc(100% - 16px);
+        max-height: clamp(43px, calc(100vh - 105px), 224px);
+        min-width: 145px;
+        padding: 4px;
+        overflow-y: auto;
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        background: var(--menu);
+        color: var(--text);
+        box-shadow: 0 3px 15px rgba(0, 0, 0, 0.18);
+      }
+      .fn-dock-popover-colors {
+        left: auto;
+        right: 8px;
+        display: flex;
+        gap: 5px;
+        padding: 7px;
+        min-width: auto;
+      }
+      .fn-dock-options { display: grid; grid-template-columns: repeat(2, minmax(72px, 1fr)); gap: 2px; }
+      .fn-dock-option {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        width: 100%;
+        min-height: 23px;
+        padding: 3px 6px;
+        border-radius: 4px;
+        text-align: start;
+      }
+      .fn-dock-menu-separator { border-top: 1px solid var(--line); margin: 3px; }
+      .fn-dock .fn-tb-swatch { border-color: var(--muted); }
+      .fn-dock .fn-tb-swatch.on { border-color: var(--menu); outline-color: var(--focus); }
+
       /* ── 格式工具栏 ────────────────────────────────────── */
       .fn-toolbar {
         position: fixed;
@@ -142,6 +303,7 @@
         width: 16px; height: 16px; padding: 0;
         border: 1px solid rgba(255, 255, 255, 0.30);
         border-radius: 50%;
+        background: var(--swatch, linear-gradient(135deg, transparent 44%, #e05252 46% 54%, transparent 56%));
         cursor: pointer;
       }
       .fn-tb-swatch:hover { border-color: #fff; transform: scale(1.15); }

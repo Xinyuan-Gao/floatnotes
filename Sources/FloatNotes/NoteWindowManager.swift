@@ -4,10 +4,14 @@ import AppKit
 final class NoteWindowManager: NSObject, NSWindowDelegate {
 
     static let shared = NoteWindowManager()
+    static let didChange = Notification.Name("FloatNotesOpenWindowsDidChange")
 
     private var panels: [String: NotePanel] = [:]
     private var cascadeIndex = 0
     private(set) var hiddenAll = false
+    private var notesInOperation: Set<String> = []
+    private let noteOperations = DispatchGroup()
+    private var savingBeforeQuit = false
 
     var onLog: ((String) -> Void)?
 
@@ -63,23 +67,34 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         let frame = store.loadFrame(for: id) ?? defaultFrame()
         let panel = NotePanel(noteID: id, frame: frame, level: currentLevel)
         panel.delegate = self
-        panel.title = id
 
         let editor = WebEditorView(frame: .zero)
-        editor.setFontSize(Settings.shared.noteFontSize)
-        editor.setFontFamily(FontCatalog.css(for: Settings.shared.noteFontFamily))
         editor.onLog = { [weak self] msg in self?.onLog?(msg) }
         editor.onReady = { [weak self, weak editor, weak panel] in
-            guard let self, let editor, let panel, self.panels[id] === panel else { return }
+            guard let self, let editor, let panel, self.panels[panel.noteID] === panel else { return }
             // 磁盘上的相对附件路径由编辑器通过 floatnotes:// 加载。
-            editor.load(markdown: NoteStore.toEditorForm(prefill ?? store.load(id)))
-            editor.setFontSize(Settings.shared.noteFontSize)
-            editor.setFontFamily(FontCatalog.css(for: Settings.shared.noteFontFamily))
+            let currentID = panel.noteID
+            let markdown = (currentID == id ? prefill : nil) ?? store.load(currentID)
+            editor.load(markdown: NoteStore.toEditorForm(markdown))
+            self.applyTypography(to: editor, for: currentID)
             self.applyAppearance(to: panel, editor: editor)
             NotificationCenter.default.post(name: .floatNotesEditorReady, object: nil)
         }
-        editor.onChange = { markdown in
-            NoteStore.shared.scheduleSave(id, markdown: markdown)
+        editor.onChange = { [weak self, weak panel] markdown in
+            guard let panel, self?.panels[panel.noteID] === panel else { return }
+            store.scheduleSave(panel.noteID, markdown: markdown)
+        }
+        editor.onTypographyChange = { [weak self, weak panel] family, size, reset in
+            guard let panel, self?.panels[panel.noteID] === panel else { return }
+            let currentID = panel.noteID
+            let settings = Settings.shared
+            if reset {
+                settings.resetTypography(for: currentID)
+            } else if let family {
+                settings.setFontFamily(family == "global" ? nil : family, for: currentID)
+            } else if let size {
+                settings.setFontSize(size, for: currentID)
+            }
         }
         panel.attachEditor(editor)
         applyAppearance(to: panel, editor: nil)
@@ -89,6 +104,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         if focus { panel.makeKey() }
 
         rememberSession()
+        notifyChanged()
         onLog?("[window] 新建窗口 \(id) | level=\(currentLevel.rawValue) "
              + "| 当前共 \(panels.count) 个")
         return panel
@@ -138,28 +154,50 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         p.delegate = nil
         p.close()
         rememberSession()
+        notifyChanged()
     }
 
     func closeAll() {
         NoteStore.shared.flush()
-        for p in Array(panels.values) {
+        let open = Array(panels.values)
+        for p in open {
             removePanel(p)
             p.delegate = nil
             p.close()
         }
         rememberSession()
+        if !open.isEmpty { notifyChanged() }
     }
 
     func closeAfterSaving(_ id: String, completion: @escaping (Bool) -> Void = { _ in }) {
         guard let panel = panels[id] else { completion(true); return }
+        guard beginNoteOperation(id) else { completion(false); return }
         saveBeforeClosing(panel) { [weak self] saved in
-            if saved, self?.panels[id] === panel { panel.close() }
+            guard let self else { completion(false); return }
+            if saved, self.panels[id] === panel { panel.close() }
+            self.finishNoteOperation(id)
             completion(saved)
         }
     }
 
     /// 退出时先保存每个编辑器，同时保留打开的笔记供下次恢复。
     func saveBeforeQuitting(completion: @escaping (Bool) -> Void) {
+        savingBeforeQuit = true
+        noteOperations.notify(queue: .main) {
+            self.saveAllOpenNotes { saved in
+                if saved {
+                    let openIDs = self.openIDs.sorted()
+                    NoteStore.shared.rememberOpenNotes(openIDs)
+                    self.onLog?("[session] 已保存退出前的 \(openIDs.count) 个笔记")
+                } else {
+                    self.savingBeforeQuit = false
+                }
+                completion(saved)
+            }
+        }
+    }
+
+    private func saveAllOpenNotes(completion: @escaping (Bool) -> Void) {
         let group = DispatchGroup()
         var allSaved = true
         for panel in panels.values {
@@ -172,14 +210,15 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         group.notify(queue: .main) {
             if !allSaved {
                 for panel in self.panels.values {
-                    panel.editorView?.resumeEditingAfterCloseFailure()
+                    panel.editorView?.resumeEditing()
                 }
             }
             completion(allSaved)
         }
     }
 
-    private func saveBeforeClosing(_ panel: NotePanel, completion: @escaping (Bool) -> Void) {
+    private func saveBeforeClosing(_ panel: NotePanel, showError: Bool = true,
+                                   completion: @escaping (Bool) -> Void) {
         let id = panel.noteID
         let store = NoteStore.shared
         guard let editor = panel.editorView else {
@@ -189,8 +228,8 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         editor.snapshotForClose { [weak self, weak panel, weak editor] ready, markdown in
             guard let panel, self?.panels[id] === panel else { completion(true); return }
             guard ready else {
-                editor?.resumeEditingAfterCloseFailure()
-                CaptureToast.shared.show("「\(id)」保存未完成，请重试", accent: .systemRed)
+                editor?.resumeEditing()
+                if showError { CaptureToast.shared.show("「\(id)」保存未完成，请重试", accent: .systemRed) }
                 completion(false)
                 return
             }
@@ -198,9 +237,91 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
                 store.scheduleSave(id, markdown: markdown)
             }
             let saved = store.flushPendingWrite(for: id)
-            if !saved { editor?.resumeEditingAfterCloseFailure() }
+            if !saved { editor?.resumeEditing() }
             completion(saved)
         }
+    }
+
+    func renameNote(_ id: String, to name: String, completion: @escaping (Result<String, Error>) -> Void) {
+        let store = NoteStore.shared
+        let newID: String
+        do {
+            newID = try store.validatedRenameID(name)
+        } catch {
+            completion(.failure(error))
+            return
+        }
+        guard newID != id else { completion(.success(id)); return }
+
+        performFileChange(for: id, completion: completion) { panel in
+            defer { panel?.editorView?.resumeEditing() }
+            guard self.panels[newID] == nil else { throw NoteStore.FileChangeError.exists(newID) }
+            let renamedID = try store.rename(id, to: newID)
+            if let panel {
+                self.panels.removeValue(forKey: id)
+                self.panels[renamedID] = panel
+                if self.keyNoteID == id { self.keyNoteID = renamedID }
+                panel.updateNoteID(renamedID)
+                store.saveFrame(panel.frameForPersistence, for: renamedID)
+                self.rememberSession()
+            }
+            self.notifyChanged()
+            self.onLog?("[notes] 已重命名 \(id) → \(renamedID)")
+            return renamedID
+        }
+    }
+
+    func moveNoteToTrash(_ id: String, completion: @escaping (Result<Void, Error>) -> Void) {
+        performFileChange(for: id, completion: completion) { panel in
+            do {
+                try NoteStore.shared.moveToTrash(id)
+            } catch {
+                panel?.editorView?.resumeEditing()
+                throw error
+            }
+            if let panel {
+                self.removePanel(panel)
+                panel.delegate = nil
+                panel.close()
+                self.rememberSession()
+            }
+            self.notifyChanged()
+            self.onLog?("[notes] 已移到废纸篓 \(id)")
+        }
+    }
+
+    private func performFileChange<Value>(for id: String,
+                                          completion: @escaping (Result<Value, Error>) -> Void,
+                                          change: @escaping (NotePanel?) throws -> Value) {
+        guard beginNoteOperation(id) else {
+            completion(.failure(NoteStore.FileChangeError.busy(id)))
+            return
+        }
+        let panel = panels[id]
+        let finish: (Bool) -> Void = { saved in
+            let result = Result {
+                guard saved else { throw NoteStore.FileChangeError.unsaved(id) }
+                return try change(panel)
+            }
+            self.finishNoteOperation(id)
+            completion(result)
+        }
+        if let panel {
+            saveBeforeClosing(panel, showError: false, completion: finish)
+        } else {
+            finish(true)
+        }
+    }
+
+    private func beginNoteOperation(_ id: String) -> Bool {
+        guard !savingBeforeQuit, notesInOperation.insert(id).inserted else { return false }
+        noteOperations.enter()
+        return true
+    }
+
+    private func finishNoteOperation(_ id: String) {
+        notesInOperation.remove(id)
+        noteOperations.leave()
     }
 
     /// 删除笔记（文件一起删）
@@ -214,6 +335,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         let id = panel.noteID
         NoteStore.shared.saveFrame(panel.frameForPersistence, for: id)
         panel.editorView?.onChange = nil
+        panel.editorView?.onTypographyChange = nil
         if keyNoteID == id { keyNoteID = nil }
         panels.removeValue(forKey: id)
     }
@@ -224,6 +346,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         guard hiddenAll else { return }
         hiddenAll = false
         for (_, p) in panels { p.orderFrontRegardless() }
+        notifyChanged()
     }
 
     func toggleAll() {
@@ -231,6 +354,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         for (_, p) in panels {
             if hiddenAll { p.orderOut(nil) } else { p.orderFrontRegardless() }
         }
+        notifyChanged()
         onLog?("[window] \(hiddenAll ? "隐藏" : "显示")全部笔记（共 \(panels.count) 个）")
     }
 
@@ -251,15 +375,22 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         let lvl = currentLevel
         let fs = Settings.shared.noteFontSize
         let family = Settings.shared.noteFontFamily
-        let fontCSS = FontCatalog.css(for: family)
         for panel in panels.values {
             if panel.isPinnedOnTop { panel.applyFloating(level: lvl) }
-            panel.editorView?.setFontSize(fs)
-            panel.editorView?.setFontFamily(fontCSS)
+            if let editor = panel.editorView { applyTypography(to: editor, for: panel.noteID) }
             applyAppearance(to: panel, editor: panel.editorView)
         }
         onLog?("[settings] 已应用：层级=\(lvl.rawValue) 字号=\(Int(fs))pt "
                + "字体=\(FontCatalog.label(for: family))")
+    }
+
+    private func applyTypography(to editor: WebEditorView, for id: String) {
+        let settings = Settings.shared
+        let family = settings.fontFamily(for: id)
+        editor.setNoteTypography(family: family, cssFamily: FontCatalog.css(for: family),
+                                 size: settings.fontSize(for: id),
+                                 inheritsFamily: settings.ownFontFamily(for: id) == nil,
+                                 inheritsSize: settings.ownFontSize(for: id) == nil)
     }
 
     private func applyAppearance(to panel: NotePanel, editor: WebEditorView?) {
@@ -343,7 +474,13 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     // MARK: - 会话
 
     private func rememberSession() {
+        // AppKit 会在退出阶段逐个关闭窗口。保留已经记录的退出前会话。
+        guard !savingBeforeQuit else { return }
         NoteStore.shared.rememberOpenNotes(Array(panels.keys).sorted())
+    }
+
+    private func notifyChanged() {
+        NotificationCenter.default.post(name: Self.didChange, object: self)
     }
 
     // MARK: - 诊断 / 自检
@@ -388,6 +525,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         NoteStore.shared.flush()
         removePanel(w)
         rememberSession()
+        notifyChanged()
         onLog?("[window] 关闭 \(w.noteID)，位置已记住")
     }
 
