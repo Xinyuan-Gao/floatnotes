@@ -7,7 +7,6 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
 
     private var panels: [String: NotePanel] = [:]
     private var cascadeIndex = 0
-    private var collapsed = false
     private(set) var hiddenAll = false
 
     var onLog: ((String) -> Void)?
@@ -28,14 +27,6 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     /// 当前置顶层级（由设置决定）
     var currentLevel: PanelLevel { Settings.shared.panelLevel }
 
-    /// 每个笔记窗口里，指针当前是否停在编辑区空白处
-    private var blankHover: [String: Bool] = [:]
-
-    /// 该窗口此刻能不能「按住内容区空白拖动」
-    func isPointerOverBlank(_ panel: NotePanel) -> Bool {
-        blankHover[panel.noteID] ?? false
-    }
-
     /// 当前获得键盘焦点的笔记（菜单里的「当前笔记」操作指向它）
     private(set) var keyNoteID: String?
 
@@ -50,7 +41,8 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     @discardableResult
     func open(_ id: String, focus: Bool = true, prefill: String? = nil) -> NotePanel {
         if let existing = panels[id] {
-            if hiddenAll || collapsed { restoreVisibility() }
+            restoreVisibility()
+            if existing.isCollapsed { existing.setCollapsed(false) }
             existing.orderFrontRegardless()
             if focus { existing.makeKey() }
             return existing
@@ -73,31 +65,24 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         panel.delegate = self
         panel.title = id
 
-        let editor = WebEditorView(frame: panel.contentView?.bounds ?? .zero)
-        editor.autoresizingMask = [.width, .height]
+        let editor = WebEditorView(frame: .zero)
         editor.setFontSize(Settings.shared.noteFontSize)
         editor.setFontFamily(FontCatalog.css(for: Settings.shared.noteFontFamily))
         editor.onLog = { [weak self] msg in self?.onLog?(msg) }
         editor.onReady = { [weak self, weak editor, weak panel] in
-            guard let editor, let panel, self?.panels[id] === panel else { return }
+            guard let self, let editor, let panel, self.panels[id] === panel else { return }
             // 磁盘上的相对附件路径由编辑器通过 floatnotes:// 加载。
             editor.load(markdown: NoteStore.toEditorForm(prefill ?? store.load(id)))
             editor.setFontSize(Settings.shared.noteFontSize)
             editor.setFontFamily(FontCatalog.css(for: Settings.shared.noteFontFamily))
-            editor.setTheme(Settings.shared.theme(for: id))
-            let bg = Settings.shared.background(for: id)
-            editor.setBackground(bg, isDark: BackgroundCatalog.isDark(bg))
-            panel.applyAppearance(opacity: Settings.shared.opacity(for: id))
+            self.applyAppearance(to: panel, editor: editor)
             NotificationCenter.default.post(name: .floatNotesEditorReady, object: nil)
         }
         editor.onChange = { markdown in
             NoteStore.shared.scheduleSave(id, markdown: markdown)
         }
-        editor.onBlankHover = { [weak self] blank in
-            self?.blankHover[id] = blank
-        }
-        panel.contentView = editor
-        panel.applyAppearance(opacity: Settings.shared.opacity(for: id))
+        panel.attachEditor(editor)
+        applyAppearance(to: panel, editor: nil)
 
         panels[id] = panel
         panel.orderFrontRegardless()
@@ -149,8 +134,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     func close(_ id: String) {
         guard let p = panels[id] else { return }
         NoteStore.shared.flush()
-        panels.removeValue(forKey: id)
-        (p.contentView as? WebEditorView)?.onChange = nil
+        removePanel(p)
         p.delegate = nil
         p.close()
         rememberSession()
@@ -158,12 +142,11 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
 
     func closeAll() {
         NoteStore.shared.flush()
-        for (_, p) in panels {
-            (p.contentView as? WebEditorView)?.onChange = nil
+        for p in Array(panels.values) {
+            removePanel(p)
             p.delegate = nil
             p.close()
         }
-        panels.removeAll()
         rememberSession()
     }
 
@@ -189,7 +172,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         group.notify(queue: .main) {
             if !allSaved {
                 for panel in self.panels.values {
-                    (panel.contentView as? WebEditorView)?.resumeEditingAfterCloseFailure()
+                    panel.editorView?.resumeEditingAfterCloseFailure()
                 }
             }
             completion(allSaved)
@@ -199,7 +182,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     private func saveBeforeClosing(_ panel: NotePanel, completion: @escaping (Bool) -> Void) {
         let id = panel.noteID
         let store = NoteStore.shared
-        guard let editor = panel.contentView as? WebEditorView else {
+        guard let editor = panel.editorView else {
             completion(store.flushPendingWrite(for: id))
             return
         }
@@ -227,6 +210,14 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         onLog?("[window] 已删除笔记 \(id)")
     }
 
+    private func removePanel(_ panel: NotePanel) {
+        let id = panel.noteID
+        NoteStore.shared.saveFrame(panel.frameForPersistence, for: id)
+        panel.editorView?.onChange = nil
+        if keyNoteID == id { keyNoteID = nil }
+        panels.removeValue(forKey: id)
+    }
+
     // MARK: - 显隐 / 收起
 
     private func restoreVisibility() {
@@ -245,14 +236,13 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
 
     /// 全部收起 / 展开。传 force 可指定目标状态而非切换。
     func collapseAll(force: Bool? = nil) {
-        let target = force ?? !collapsed
-        guard target != collapsed else { return }
-        for (_, p) in panels { p.setCollapsed(target) }
-        collapsed = target
+        let target = force ?? !isCollapsed
+        guard panels.values.contains(where: { $0.isCollapsed != target }) else { return }
+        for panel in panels.values { panel.setCollapsed(target) }
         onLog?("[window] 全部\(target ? "收起" : "展开")（\(panels.count) 个窗口）")
     }
 
-    var isCollapsed: Bool { collapsed }
+    var isCollapsed: Bool { !panels.isEmpty && panels.values.allSatisfy(\.isCollapsed) }
 
     // MARK: - 设置
 
@@ -260,19 +250,28 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     func applySettings() {
         let lvl = currentLevel
         let fs = Settings.shared.noteFontSize
-        for (id, p) in panels {
-            p.applyFloating(level: lvl)
-            (p.contentView as? WebEditorView)?.setFontSize(fs)
-            (p.contentView as? WebEditorView)?.setFontFamily(
-                FontCatalog.css(for: Settings.shared.noteFontFamily))
-            (p.contentView as? WebEditorView)?.setTheme(Settings.shared.theme(for: id))
-            let bg = Settings.shared.background(for: id)
-            (p.contentView as? WebEditorView)?.setBackground(
-                bg, isDark: BackgroundCatalog.isDark(bg))
-            p.applyAppearance(opacity: Settings.shared.opacity(for: id))
+        let family = Settings.shared.noteFontFamily
+        let fontCSS = FontCatalog.css(for: family)
+        for panel in panels.values {
+            if panel.isPinnedOnTop { panel.applyFloating(level: lvl) }
+            panel.editorView?.setFontSize(fs)
+            panel.editorView?.setFontFamily(fontCSS)
+            applyAppearance(to: panel, editor: panel.editorView)
         }
         onLog?("[settings] 已应用：层级=\(lvl.rawValue) 字号=\(Int(fs))pt "
-               + "字体=\(FontCatalog.label(for: Settings.shared.noteFontFamily))")
+               + "字体=\(FontCatalog.label(for: family))")
+    }
+
+    private func applyAppearance(to panel: NotePanel, editor: WebEditorView?) {
+        let id = panel.noteID
+        let theme = Settings.shared.theme(for: id)
+        let background = Settings.shared.background(for: id)
+        let isDarkBackground = background == "none" ? nil : BackgroundCatalog.isDark(background)
+        panel.updateHeaderAppearance(theme: theme, isDarkBackground: isDarkBackground)
+        panel.applyAppearance(opacity: Settings.shared.opacity(for: id))
+        let editorTheme = isDarkBackground.map { $0 ? "dark" : "light" } ?? theme
+        editor?.setTheme(editorTheme)
+        editor?.setBackground(background, isDark: isDarkBackground ?? false)
     }
 
     /// ⌥⌘L：在「普通置顶」和「盖住菜单栏」之间切换
@@ -291,7 +290,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         var skipped: [String] = []
         for id in ids {
             guard let panel = panels[id],
-                  let editor = panel.contentView as? WebEditorView else { continue }
+                  let editor = panel.editorView else { continue }
 
             // 本地还有没落盘的输入 → 跳过，绝不覆盖用户正在打的内容。
             // force = true 用于归档这类「文件已被本程序正式改写」的场景。
@@ -350,7 +349,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     // MARK: - 诊断 / 自检
 
     func editor(for id: String) -> WebEditorView? {
-        panels[id]?.contentView as? WebEditorView
+        panels[id]?.editorView
     }
 
     func panel(for id: String) -> NotePanel? { panels[id] }
@@ -365,10 +364,13 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
             if cb.contains(.stationary) { flags.append("stationary") }
             return """
               · \(id)
-                  level=\(p.level.rawValue)  isFloatingPanel=\(p.isFloatingPanel)  \
+                  level=\(p.level.rawValue)  pinned=\(p.isPinnedOnTop)  collapsed=\(p.isCollapsed)  \
+                isFloatingPanel=\(p.isFloatingPanel)  \
                 hidesOnDeactivate=\(p.hidesOnDeactivate)  visible=\(p.isVisible)
                   behavior=[\(flags.joined(separator: ", "))]
                   frame=\(NSStringFromRect(p.frame))
+                  savedFrame=\(NSStringFromRect(p.frameForPersistence))
+                  editorFrame=\(p.editorView.map { NSStringFromRect($0.frame) } ?? "none")
             """
         }.joined(separator: "\n")
     }
@@ -384,9 +386,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         guard let w = notification.object as? NotePanel else { return }
         NoteStore.shared.flush()
-        (w.contentView as? WebEditorView)?.onChange = nil
-        NoteStore.shared.saveFrame(w.frame, for: w.noteID)
-        panels.removeValue(forKey: w.noteID)
+        removePanel(w)
         rememberSession()
         onLog?("[window] 关闭 \(w.noteID)，位置已记住")
     }
@@ -398,12 +398,12 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
 
     func windowDidMove(_ notification: Notification) {
         guard let w = notification.object as? NotePanel else { return }
-        NoteStore.shared.saveFrame(w.frame, for: w.noteID)
+        NoteStore.shared.saveFrame(w.frameForPersistence, for: w.noteID)
     }
 
     func windowDidResize(_ notification: Notification) {
         guard let w = notification.object as? NotePanel else { return }
-        NoteStore.shared.saveFrame(w.frame, for: w.noteID)
+        NoteStore.shared.saveFrame(w.frameForPersistence, for: w.noteID)
     }
 }
 

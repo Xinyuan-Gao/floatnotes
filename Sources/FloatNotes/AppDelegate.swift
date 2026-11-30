@@ -702,31 +702,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         perm.target = self
         menu.addItem(perm)
 
-        let restart = NSMenuItem(title: "重启悬浮笔记", action: #selector(restartApp), keyEquivalent: "")
-        restart.target = self
-        menu.addItem(restart)
-
         menu.addItem(.separator())
 
         let settings = NSMenuItem(title: "设置…", action: #selector(openSettings), keyEquivalent: ",")
         settings.target = self
         menu.addItem(settings)
 
-        let gc = NSMenuItem(title: "清理未使用的附件…", action: #selector(cleanupAttachments), keyEquivalent: "")
-        gc.target = self
-        menu.addItem(gc)
-
-        let perf = NSMenuItem(title: "内存诊断", action: #selector(printPerf), keyEquivalent: "")
-        perf.target = self
-        menu.addItem(perf)
-
-        let diag = NSMenuItem(title: "窗口诊断", action: #selector(printDiagnostics), keyEquivalent: "")
-        diag.target = self
-        menu.addItem(diag)
-
         let folder = NSMenuItem(title: "打开笔记文件夹", action: #selector(openNotesFolder), keyEquivalent: "")
         folder.target = self
         menu.addItem(folder)
+
+        let maintenance = menu.addItem(withTitle: "维护与诊断", action: nil, keyEquivalent: "")
+        let maintenanceMenu = NSMenu()
+        for (title, action) in [
+            ("内存诊断", #selector(printPerf)),
+            ("窗口诊断", #selector(printDiagnostics)),
+            ("清理未使用的附件…", #selector(cleanupAttachments)),
+            ("重启悬浮笔记", #selector(restartApp)),
+        ] {
+            maintenanceMenu.addItem(withTitle: title, action: action, keyEquivalent: "").target = self
+        }
+        maintenance.submenu = maintenanceMenu
 
         menu.addItem(.separator())
 
@@ -747,28 +743,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         header.isEnabled = false
         menu.addItem(header)
 
+        let management = NSMenu()
         for id in recents {
             let isOpen = NoteWindowManager.shared.panel(for: id) != nil
-            let mi = NSMenuItem(title: "    \(isOpen ? "●" : "○") \(id)", action: nil, keyEquivalent: "")
+            let open = menu.addItem(withTitle: "    \(isOpen ? "●" : "○") \(id)",
+                                    action: #selector(openRecent(_:)), keyEquivalent: "")
+            open.target = self
+            open.representedObject = id
 
-            let sub = NSMenu()
-            let open = NSMenuItem(title: "打开", action: #selector(openRecent(_:)), keyEquivalent: "")
-            open.target = self; open.representedObject = id
-            sub.addItem(open)
-
-            let reveal = NSMenuItem(title: "在访达中显示", action: #selector(revealRecent(_:)), keyEquivalent: "")
-            reveal.target = self; reveal.representedObject = id
-            sub.addItem(reveal)
-
-            sub.addItem(.separator())
-
-            let del = NSMenuItem(title: "删除…", action: #selector(deleteRecent(_:)), keyEquivalent: "")
-            del.target = self; del.representedObject = id
-            sub.addItem(del)
-
-            mi.submenu = sub
-            menu.addItem(mi)
+            let actions = NSMenu()
+            let reveal = actions.addItem(withTitle: "在访达中显示",
+                                         action: #selector(revealRecent(_:)), keyEquivalent: "")
+            reveal.target = self
+            reveal.representedObject = id
+            actions.addItem(.separator())
+            let delete = actions.addItem(withTitle: "删除…",
+                                         action: #selector(deleteRecent(_:)), keyEquivalent: "")
+            delete.target = self
+            delete.representedObject = id
+            management.addItem(withTitle: id, action: nil, keyEquivalent: "").submenu = actions
         }
+        menu.addItem(withTitle: "管理最近笔记", action: nil, keyEquivalent: "").submenu = management
     }
 
     // MARK: - 悬浮球
@@ -1290,9 +1285,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // 置顶开关
         let pinned = NoteWindowManager.shared.panel(for: id)?.isPinnedOnTop ?? true
-        let pin = NSMenuItem(title: pinned ? "✓ 保持置顶" : "保持置顶",
-                             action: #selector(togglePinAction), keyEquivalent: "")
+        let pin = NSMenuItem(title: "保持置顶",
+                             action: #selector(togglePinAction(_:)), keyEquivalent: "")
+        pin.state = pinned ? .on : .off
         pin.target = self
+        pin.representedObject = id
         sub.addItem(pin)
 
         sub.addItem(.separator())
@@ -1342,8 +1339,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Self.log("[appearance] \(id) 主题 → \(v)")
     }
 
-    @objc private func togglePinAction() {
-        guard let id = NoteWindowManager.shared.activeNoteID,
+    @objc private func togglePinAction(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
               let panel = NoteWindowManager.shared.panel(for: id) else { return }
         panel.setPinnedOnTop(!panel.isPinnedOnTop)
         Self.log("[appearance] \(id) 置顶 → \(panel.isPinnedOnTop)")
@@ -1396,7 +1393,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let size = NSSize(width: 420, height: 340)   // 故意用小窗，制造溢出
         let panel = NotePanel(noteID: "探针", frame: NSRect(origin: .zero, size: size))
         let editor = WebEditorView(frame: NSRect(origin: .zero, size: size))
-        panel.contentView = editor
+        panel.attachEditor(editor)
         panel.orderFrontRegardless()
 
         var tall = "# 滚动测试\n\n"
@@ -1881,7 +1878,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let editor = WebEditorView(frame: NSRect(origin: .zero, size: size))
         editor.setFontSize(15)
         editor.onReady = { editor.load(markdown: Self.screenshotMarkdown) }
-        panel.contentView = editor
+        panel.attachEditor(editor)
         panel.orderFrontRegardless()
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
@@ -1975,7 +1972,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             editor.setBackground(bgKey, isDark: BackgroundCatalog.isDark(bgKey))
             editor.load(markdown: Self.screenshotMarkdown)
         }
-        panel.contentView = editor
+        panel.attachEditor(editor)
         panel.orderFrontRegardless()
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
@@ -2070,13 +2067,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - 按住内容区空白拖动窗口
     //
-    // 笔记窗口的内容区是 WKWebView，它会把鼠标事件全部吃掉，
-    // 所以窗口原来只能靠顶部那一条标题栏拖动。
-    // 这里让 JS 上报「指针是否停在编辑区空白处」，再用本地事件监听接管拖动。
+    // 用按下时的 DOM 命中结果区分空白拖动和正文选字。WebKit 异步回传时，
+    // 先保留原始窗口位置和最新鼠标坐标，以覆盖快速按下、拖动和松手。
 
     private var dragMonitor: Any?
-    private var contentDrag: (startMouse: NSPoint, startOrigin: NSPoint, panel: NotePanel)?
-    private var contentDragMoved = false
+    private struct ContentDrag {
+        let id = UUID()
+        weak var panel: NotePanel?
+        let startMouse: NSPoint
+        let startOrigin: NSPoint
+        var isBlank: Bool?
+        var latestPoint: NSPoint?
+        var released = false
+        var moved = false
+    }
+    private var contentDrag: ContentDrag?
 
     /// 位移小于这个值当成单击，不吞事件 —— 免得影响正常的点选和放光标
     static let contentDragThreshold: CGFloat = 3
@@ -2086,21 +2091,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
         ) { [weak self] event in
             guard let self, let panel = event.window as? NotePanel else { return event }
+            let point = panel.convertPoint(toScreen: event.locationInWindow)
 
             switch event.type {
             case .leftMouseDown:
-                if NoteWindowManager.shared.isPointerOverBlank(panel) {
-                    self.beginContentDrag(panel: panel)
-                } else {
-                    self.contentDrag = nil
-                }
-                return event          // 不吞：单击仍然能正常聚焦
+                self.endContentDrag()
+                self.checkContentDragHit(panel: panel, at: event.locationInWindow, screenPoint: point)
+                return event
 
             case .leftMouseDragged:
-                guard self.contentDrag != nil else { return event }
-                return self.updateContentDrag(to: NSEvent.mouseLocation) ? nil : event
+                guard self.contentDrag?.panel === panel else { return event }
+                self.contentDrag?.latestPoint = point
+                return self.updateContentDrag(to: point) ? nil : event
 
             case .leftMouseUp:
+                guard self.contentDrag?.panel === panel else { return event }
+                self.contentDrag?.latestPoint = point
+                self.contentDrag?.released = true
+                guard self.contentDrag?.isBlank == true else { return event }
+                self.updateContentDrag(to: point)
                 self.endContentDrag()
                 return event
 
@@ -2110,44 +2119,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    func beginContentDrag(panel: NotePanel, at point: NSPoint? = nil) {
-        contentDrag = (point ?? NSEvent.mouseLocation, panel.frame.origin, panel)
-        contentDragMoved = false
+    private func checkContentDragHit(panel: NotePanel, at point: NSPoint, screenPoint: NSPoint) {
+        guard !panel.isCollapsed, let editor = panel.editorView,
+              let webView = editor.webView else { return }
+        let local = webView.convert(point, from: nil)
+        guard webView.bounds.contains(local) else { return }
+
+        beginContentDrag(panel: panel, at: screenPoint, isBlank: nil)
+        guard let id = contentDrag?.id else { return }
+        let x = local.x - webView.bounds.minX
+        let y = webView.isFlipped ? local.y - webView.bounds.minY : webView.bounds.maxY - local.y
+        editor.evaluate("window.FloatNotes?.isBlankAt(\(x), \(y)) === true") { [weak self, weak panel] result in
+            guard let self, let drag = self.contentDrag, drag.id == id else { return }
+            guard let panel, panel.isVisible, !panel.isCollapsed,
+                  NoteWindowManager.shared.panel(for: panel.noteID) === panel,
+                  result as? Bool == true else {
+                self.contentDrag = nil
+                return
+            }
+            self.contentDrag?.isBlank = true
+            if let latest = drag.latestPoint { self.updateContentDrag(to: latest) }
+            if drag.released { self.endContentDrag() }
+        }
+    }
+
+    private func beginContentDrag(panel: NotePanel, at point: NSPoint, isBlank: Bool? = true) {
+        contentDrag = ContentDrag(panel: panel, startMouse: point, startOrigin: panel.frame.origin,
+                                  isBlank: isBlank)
     }
 
     /// 回传 true 表示这次拖动已被接管（调用方应把事件吞掉）
     @discardableResult
     func updateContentDrag(to point: NSPoint) -> Bool {
-        guard let d = contentDrag else { return false }
+        guard let d = contentDrag, d.isBlank == true, let panel = d.panel,
+              !panel.isCollapsed else { return false }
         let dx = point.x - d.startMouse.x
         let dy = point.y - d.startMouse.y
 
-        if !contentDragMoved {
+        if !d.moved {
             guard abs(dx) > Self.contentDragThreshold || abs(dy) > Self.contentDragThreshold else {
                 return false          // 还没越过阈值，交给 WebView 自己处理
             }
-            contentDragMoved = true
+            contentDrag?.moved = true
         }
-        d.panel.setFrameOrigin(NSPoint(x: d.startOrigin.x + dx,
-                                       y: d.startOrigin.y + dy))
+        panel.setFrameOrigin(NSPoint(x: d.startOrigin.x + dx, y: d.startOrigin.y + dy))
         return true
     }
 
     func endContentDrag() {
         guard let d = contentDrag else { return }
         contentDrag = nil
-        contentDragMoved = false
+        guard d.moved, let panel = d.panel else { return }
 
         // 夹回屏幕内（位置会被 windowDidMove 顺手存下来）
-        guard let screen = d.panel.screen ?? NSScreen.main else { return }
+        guard let screen = panel.screen ?? NSScreen.main else { return }
         let v = screen.visibleFrame
-        var f = d.panel.frame
+        var f = panel.frame
         let x = min(max(f.origin.x, v.minX), max(v.minX, v.maxX - f.width))
         let y = min(max(f.origin.y, v.minY), max(v.minY, v.maxY - f.height))
         if x != f.origin.x || y != f.origin.y {
             f.origin = NSPoint(x: x, y: y)
-            d.panel.setFrame(f, display: true)
+            panel.setFrame(f, display: true)
         }
+        Self.log("[window] 编辑区空白拖动 \(panel.noteID) → \(NSStringFromPoint(panel.frame.origin))")
     }
 
     // MARK: - 自检（M1 全链路）
@@ -2458,6 +2492,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Self.log("[selftest] 全部收起: 收起高=\(Int(collapsedH)) 展开高=\(Int(expandedH))")
         if collapsedH < 1 || collapsedH >= expandedH {
             problems.append("全部收起未生效 (\(Int(collapsedH)) → \(Int(expandedH)))")
+        }
+
+        let manager = NoteWindowManager.shared
+        if let panel = manager.panel(for: Self.selftestID),
+           let menu = statusItem?.menu {
+            let otherID = NoteStore.shared.uniqueNoteID(base: "窗口状态自检")
+            let other = manager.open(otherID, focus: false)
+            panel.setPinnedOnTop(false)
+            let fontSize = Settings.shared.noteFontSize
+            Settings.shared.noteFontSize = fontSize == 18 ? 20 : 18
+            let levelsPreserved = panel.level == .normal && other.level == .floating
+            Self.log("[selftest] 改字号后单窗层级 = \(panel.level.rawValue) / \(other.level.rawValue)")
+            if !levelsPreserved { problems.append("全局设置覆盖了单窗置顶状态") }
+            Settings.shared.noteFontSize = fontSize
+            panel.setPinnedOnTop(true)
+
+            panel.setCollapsed(true)
+            manager.collapseAll()
+            let allCollapsed = panel.isCollapsed && other.isCollapsed
+            manager.collapseAll()
+            let allExpanded = !panel.isCollapsed && !other.isCollapsed
+            Self.log("[selftest] 混合收起 → 全部收起 = \(allCollapsed)，再切换 → 全部展开 = \(allExpanded)")
+            if !allCollapsed || !allExpanded { problems.append("单窗与全部收起状态不同步") }
+            manager.deleteNote(otherID)
+
+            panel.setCollapsed(true)
+            menuNeedsUpdate(menu)
+            let directItem = menu.items.firstIndex {
+                ($0.representedObject as? String) == Self.selftestID
+                    && $0.action == #selector(openRecent(_:)) && $0.submenu == nil
+            }
+            if let directItem { menu.performActionForItem(at: directItem) }
+            let reopened = directItem != nil && !panel.isCollapsed
+            Self.log("[selftest] 状态栏最近笔记动作直接展开窗口 = \(reopened)")
+            if !reopened { problems.append("状态栏最近笔记动作未直接展开窗口") }
+            panel.setCollapsed(false)
+        } else {
+            problems.append("无法验证状态栏最近笔记动作")
         }
 
         stage9()
@@ -3121,13 +3193,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let js = #"""
         (() => {
           const el = document.querySelector('.tiptap, .ProseMirror, .bn-editor');
-          if (!el) return 'no editor';
-          const r = el.getBoundingClientRect();
-          return JSON.stringify({
-            leftPad:   window.FloatNotes._testBlankAt(r.left + 6, r.top + r.height * 0.5),
-            bottomPad: window.FloatNotes._testBlankAt(r.left + r.width / 2, r.bottom - 8),
-            onText:    window.FloatNotes._testBlankAt(r.left + 30, r.top + 20),
-          });
+          const container = el?.closest('.bn-container');
+          if (!container) return 'no editor';
+          const oldTop = container.scrollTop;
+          try {
+            container.scrollTop = 0;
+            const r = el.getBoundingClientRect();
+            const visibleHeight = Math.min(r.height, container.clientHeight);
+            const leftPad = window.FloatNotes.isBlankAt(r.left + 6, r.top + visibleHeight / 2);
+            const onText = window.FloatNotes.isBlankAt(r.left + 30, r.top + 20);
+            container.scrollTop = container.scrollHeight;
+            const bottom = el.getBoundingClientRect();
+            const bottomPad = window.FloatNotes.isBlankAt(bottom.left + bottom.width / 2, bottom.bottom - 8);
+            return JSON.stringify({ leftPad, bottomPad, onText });
+          } finally {
+            container.scrollTop = oldTop;
+          }
         })()
         """#
         ed.evaluate(js) { [weak self] result in
@@ -3875,11 +3956,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func stage21Wheel(panel: NotePanel, ed: WebEditorView) {
         guard !finished else { return }
 
-        // 把**光标**挪到窗口正中，而不是把窗口挪到光标底下。
+        // 把**光标**挪到编辑区正中，而不是把窗口挪到光标底下。
         // 后者在光标贴近屏幕边缘时会被 constrainFrameRect 夹回来，
         // 窗口就不在光标下面了，滚轮事件自然打不到 —— 表现为偶发「滚不动」假失败。
         let savedCursor = CGEvent(source: nil)?.location
-        let cgRect = ScreenCapture.screenPointRect(fromCocoa: panel.frame)
+        let editorFrame = panel.convertToScreen(ed.convert(ed.bounds, to: nil))
+        let cgRect = ScreenCapture.screenPointRect(fromCocoa: editorFrame)
         CGWarpMouseCursorPosition(CGPoint(x: cgRect.midX, y: cgRect.midY))
         // 滚轮事件送给「光标底下那个窗口」，所以光标到底有没有落在窗口里必须打出来 ——
         // 不然「滚不动」既可能是真回归，也可能只是光标没到位。

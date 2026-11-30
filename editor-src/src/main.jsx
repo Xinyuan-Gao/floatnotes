@@ -26,7 +26,7 @@ const log = (text) => post({ type: "log", text });
 function isBlankTarget(el) {
   if (!el || typeof el.closest !== "function") return false;
   if (!el.closest(".bn-container")) return false;      // 不在编辑区
-  if (el.closest(".bn-block-content")) return false;   // 落在某个块上
+  if (el.closest(".bn-block-content, button, [role='button']")) return false;
   return true;
 }
 
@@ -681,8 +681,7 @@ function App() {
           bg: cs.backgroundImage.slice(0, 80),
         });
       },
-      // 自检用：某个坐标点算不算空白
-      _testBlankAt(x, y) {
+      isBlankAt(x, y) {
         return isBlankTarget(document.elementFromPoint(x, y));
       },
       // 自检用
@@ -811,19 +810,6 @@ function App() {
     const onChange = (e) => setSystemDark(e.matches);
     mq.addEventListener?.("change", onChange);
     return () => mq.removeEventListener?.("change", onChange);
-  }, []);
-
-  // 告诉 Swift 指针现在是不是停在空白处 —— 决定「按住空白拖动窗口」能不能触发。
-  // 只在状态翻转时发消息，避免每次 mousemove 都过一遍桥。
-  useEffect(() => {
-    let last = null;
-    const report = (blank) => {
-      if (blank !== last) { last = blank; post({ type: "blankHover", blank }); }
-    };
-    const onMove = (e) => report(isBlankTarget(e.target));
-    document.addEventListener("mousemove", onMove, true);
-    document.addEventListener("mouseleave", () => report(false));
-    return () => document.removeEventListener("mousemove", onMove, true);
   }, []);
 
   // 粘贴图片时显式插成「内嵌图片」块。

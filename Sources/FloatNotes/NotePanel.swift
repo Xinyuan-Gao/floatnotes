@@ -19,7 +19,7 @@ enum PanelLevel: String, CaseIterable {
     }
 }
 
-/// 笔记窗口：永远置顶、跨 Space、可浮在别的 App 全屏之上、点击不激活本 App。
+/// 笔记窗口支持单窗置顶、跨 Space，点击时不激活本 App。
 final class NotePanel: NSPanel {
 
     // 必须为 true，否则无法输入文字
@@ -27,11 +27,20 @@ final class NotePanel: NSPanel {
     override var canBecomeMain: Bool { true }
 
     let noteID: String
+    private let header = NoteHeaderView(frame: .zero)
+    private(set) var editorView: WebEditorView?
+
+    private static let expandedMinimum = NSSize(width: 280, height: 180)
+    static let collapsedHeight: CGFloat = 30
 
     init(noteID: String, frame: NSRect, level: PanelLevel = .floating) {
         self.noteID = noteID
+        let size = NSSize(width: max(frame.width, Self.expandedMinimum.width),
+                          height: max(frame.height, Self.expandedMinimum.height))
+        let initialFrame = NSRect(x: frame.minX, y: frame.maxY - size.height,
+                                  width: size.width, height: size.height)
         super.init(
-            contentRect: frame,
+            contentRect: initialFrame,
             styleMask: [.nonactivatingPanel,        // ★ 点击不激活本 App（不打断阅读）
                         .titled,
                         .closable,
@@ -43,13 +52,45 @@ final class NotePanel: NSPanel {
         )
         applyFloating(level: level)
 
+        title = noteID
         titleVisibility = .hidden
         titlebarAppearsTransparent = true
-        isMovableByWindowBackground = true
+        isMovableByWindowBackground = false
         isReleasedWhenClosed = false
-        minSize = NSSize(width: 280, height: 180)
+        minSize = Self.expandedMinimum
         animationBehavior = .utilityWindow
+        standardWindowButton(.miniaturizeButton)?.isHidden = true
         standardWindowButton(.zoomButton)?.isHidden = true
+
+        if let content = contentView {
+            header.frame = NSRect(x: 0, y: content.bounds.height - Self.collapsedHeight,
+                                  width: content.bounds.width, height: Self.collapsedHeight)
+            header.autoresizingMask = [.width, .minYMargin]
+            content.addSubview(header)
+        }
+        header.configure(for: self)
+    }
+
+    func attachEditor(_ editor: WebEditorView) {
+        guard let content = contentView else { return }
+        editorView?.removeFromSuperview()
+        editorView = editor
+        editor.frame = NSRect(x: 0, y: 0, width: content.bounds.width,
+                              height: max(0, content.bounds.height - Self.collapsedHeight))
+        editor.autoresizingMask = [.width, .height]
+        editor.isHidden = isCollapsed
+        content.addSubview(editor, positioned: .below, relativeTo: header)
+        initialFirstResponder = editor.webView
+    }
+
+    func updateHeaderAppearance(theme: String, isDarkBackground: Bool?) {
+        if let isDarkBackground {
+            header.appearance = NSAppearance(named: isDarkBackground ? .darkAqua : .aqua)
+        } else if theme == "light" || theme == "dark" {
+            header.appearance = NSAppearance(named: theme == "dark" ? .darkAqua : .aqua)
+        } else {
+            header.appearance = nil
+        }
     }
 
     /// 置顶行为集中在这里，方便 M0 阶段逐项验证 / 调整
@@ -65,35 +106,43 @@ final class NotePanel: NSPanel {
         becomesKeyOnlyIfNeeded = false
     }
 
-    /// 折叠成一条细栏（像 Stickies 那样）
+    /// 折叠时保留展开尺寸，若移动了细栏则沿用其当前左上角。
     private var expandedFrame: NSRect?
+    private var expandedMaximumSize: NSSize?
     private(set) var isCollapsed = false
 
-    static let collapsedHeight: CGFloat = 30
+    var frameForPersistence: NSRect {
+        guard isCollapsed, let saved = expandedFrame else { return frame }
+        return NSRect(x: frame.minX, y: frame.maxY - saved.height,
+                      width: saved.width, height: saved.height)
+    }
 
     /// 设置收起状态（幂等，可重复调用）
     func setCollapsed(_ collapsed: Bool) {
         guard collapsed != isCollapsed else { return }
-        isCollapsed = collapsed
 
         if collapsed {
-            expandedFrame = frame
+            let expanded = frame
+            expandedFrame = expanded
+            expandedMaximumSize = maxSize
+            isCollapsed = true
+            editorView?.isHidden = true
             minSize = NSSize(width: 160, height: Self.collapsedHeight)
-            var f = frame
-            f.origin.y += f.height - Self.collapsedHeight
-            f.size.height = Self.collapsedHeight
-            setFrame(f, display: true, animate: true)
+            maxSize = NSSize(width: maxSize.width, height: Self.collapsedHeight)
+            let bar = NSRect(x: expanded.minX, y: expanded.maxY - Self.collapsedHeight,
+                             width: expanded.width, height: Self.collapsedHeight)
+            setFrame(bar, display: true)
         } else {
-            minSize = NSSize(width: 280, height: 180)
-            if let saved = expandedFrame {
-                setFrame(saved, display: true, animate: true)
-            } else {
-                var f = frame
-                f.size.height = max(180, f.height)
-                setFrame(f, display: true, animate: true)
-            }
+            let saved = frameForPersistence
+            isCollapsed = false
+            if let expandedMaximumSize { maxSize = expandedMaximumSize }
+            minSize = Self.expandedMinimum
+            setFrame(saved, display: true)
             expandedFrame = nil
+            expandedMaximumSize = nil
+            editorView?.isHidden = false
         }
+        header.updateControls()
     }
 
     func toggleCollapse() { setCollapsed(!isCollapsed) }
@@ -115,6 +164,140 @@ final class NotePanel: NSPanel {
             collectionBehavior = [.fullScreenAuxiliary]
             isFloatingPanel = false
         }
+        header.updateControls()
+    }
+}
+
+private final class NoteHeaderView: NSView {
+    private weak var panel: NotePanel?
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let pinButton = NoteHeaderButton()
+    private let collapseButton = NoteHeaderButton()
+    private var dragOrigin: (pointer: NSPoint, window: NSPoint)?
+    private var didDrag = false
+
+    func configure(for panel: NotePanel) {
+        self.panel = panel
+        titleLabel.stringValue = panel.noteID
+        titleLabel.toolTip = panel.noteID
+        titleLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        addSubview(titleLabel)
+
+        pinButton.target = self
+        pinButton.action = #selector(togglePin)
+        pinButton.setButtonType(.toggle)
+        collapseButton.target = self
+        collapseButton.action = #selector(toggleCollapse)
+        for button in [pinButton, collapseButton] {
+            button.isBordered = false
+            button.imagePosition = .imageOnly
+            addSubview(button)
+        }
+        updateControls()
+    }
+
+    func updateControls() {
+        guard let panel else { return }
+        let pinned = panel.isPinnedOnTop
+        let collapsed = panel.isCollapsed
+        pinButton.setSymbol(pinned ? "pin.fill" : "pin", label: pinned ? "取消置顶" : "置顶")
+        pinButton.state = pinned ? .on : .off
+        pinButton.contentTintColor = pinned ? .controlAccentColor : .secondaryLabelColor
+        collapseButton.setSymbol(collapsed ? "chevron.down" : "chevron.up",
+                                 label: collapsed ? "展开笔记" : "收起笔记")
+        collapseButton.contentTintColor = .secondaryLabelColor
+    }
+
+    override func layout() {
+        super.layout()
+        let trailing: CGFloat = 5
+        let buttonWidth: CGFloat = 26
+        let height: CGFloat = 24
+        let y = (bounds.height - height) / 2
+        collapseButton.frame = NSRect(x: bounds.width - trailing - buttonWidth, y: y,
+                                      width: buttonWidth, height: height)
+        pinButton.frame = collapseButton.frame.offsetBy(dx: -buttonWidth, dy: 0)
+        let leading: CGFloat = 33      // 给系统关闭按钮留出空间
+        titleLabel.frame = NSRect(x: leading, y: (bounds.height - 16) / 2,
+                                  width: max(0, pinButton.frame.minX - leading - 6), height: 16)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.windowBackgroundColor.setFill()
+        bounds.fill()
+        NSColor.separatorColor.setFill()
+        NSRect(x: 0, y: 0, width: bounds.width,
+               height: 1 / (window?.backingScaleFactor ?? 1)).fill()
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        return hit === titleLabel ? self : hit
+    }
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        dragOrigin = nil
+        didDrag = false
+        guard let panel else { return }
+        if event.clickCount == 2 {
+            panel.toggleCollapse()
+        } else {
+            dragOrigin = (panel.convertPoint(toScreen: event.locationInWindow), panel.frame.origin)
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let panel, let origin = dragOrigin else { return }
+        let pointer = panel.convertPoint(toScreen: event.locationInWindow)
+        let dx = pointer.x - origin.pointer.x
+        let dy = pointer.y - origin.pointer.y
+        guard didDrag || abs(dx) > 3 || abs(dy) > 3 else { return }
+        didDrag = true
+        panel.setFrameOrigin(NSPoint(x: origin.window.x + dx, y: origin.window.y + dy))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        defer {
+            dragOrigin = nil
+            didDrag = false
+        }
+        guard didDrag, let panel else { return }
+        let pointer = panel.convertPoint(toScreen: event.locationInWindow)
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) })
+                ?? panel.screen ?? NSScreen.main else { return }
+        let available = screen.visibleFrame
+        let frame = panel.frame
+        // 保留足够可抓取的顶栏，允许大窗超出屏幕边界。
+        let visibleWidth = min(frame.width, 120)
+        let x = min(max(frame.minX, available.minX + visibleWidth - frame.width),
+                    available.maxX - visibleWidth)
+        let top = min(max(frame.maxY, available.minY + NotePanel.collapsedHeight),
+                      available.maxY)
+        panel.setFrameOrigin(NSPoint(x: x, y: top - frame.height))
+    }
+
+    @objc private func togglePin() {
+        guard let panel else { return }
+        panel.setPinnedOnTop(!panel.isPinnedOnTop)
+    }
+
+    @objc private func toggleCollapse() { panel?.toggleCollapse() }
+}
+
+private final class NoteHeaderButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    func setSymbol(_ name: String, label: String) {
+        let symbol = NSImage(systemSymbolName: name, accessibilityDescription: label)?
+            .withSymbolConfiguration(.init(pointSize: 11, weight: .semibold))
+        image = symbol
+        alternateImage = symbol
+        toolTip = label
+        setAccessibilityLabel(label)
     }
 }
 
