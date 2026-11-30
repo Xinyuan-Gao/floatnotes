@@ -91,11 +91,26 @@ final class NotePanel: NSPanel {
         header.updateTitle(id)
     }
 
-    func toggleFormatBar() {
-        guard !isCollapsed else { return }
-        isFormatBarOpen.toggle()
-        editorView?.setFormatBarVisible(isFormatBarOpen)
+    func setFormatBarOpen(_ open: Bool) {
+        guard !isCollapsed, open != isFormatBarOpen else { return }
+        isFormatBarOpen = open
+        editorView?.setFormatBarVisible(open)
         header.updateControls()
+    }
+
+    func toggleFormatBar() { setFormatBarOpen(!isFormatBarOpen) }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, event.keyCode == 53,
+           event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+           editorView?.dismissFormatMenuIfOpen() == true {
+            return
+        }
+        super.sendEvent(event)
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        if editorView?.dismissFormatMenuIfOpen() != true { super.cancelOperation(sender) }
     }
 
     func updateHeaderAppearance(theme: String, isDarkBackground: Bool?) {
@@ -188,7 +203,7 @@ final class NotePanel: NSPanel {
 private final class NoteHeaderView: NSView {
     private weak var panel: NotePanel?
     private let titleLabel = NSTextField(labelWithString: "")
-    private let formatBarButton = NoteHeaderButton()
+    private let formatBarButton = FormatBarButton()
     private let pinButton = NoteHeaderButton()
     private let collapseButton = NoteHeaderButton()
     private var dragOrigin: (pointer: NSPoint, window: NSPoint)?
@@ -205,7 +220,7 @@ private final class NoteHeaderView: NSView {
         formatBarButton.action = #selector(toggleFormatBar)
         formatBarButton.setButtonType(.toggle)
         formatBarButton.refusesFirstResponder = true
-        formatBarButton.setSymbol("textformat", label: "字样与格式栏")
+        formatBarButton.setSymbol("textformat", label: "字样与格式栏", pointSize: 13)
         pinButton.target = self
         pinButton.action = #selector(togglePin)
         pinButton.setButtonType(.toggle)
@@ -229,8 +244,9 @@ private final class NoteHeaderView: NSView {
         let pinned = panel.isPinnedOnTop
         let collapsed = panel.isCollapsed
         formatBarButton.state = panel.isFormatBarOpen && !collapsed ? .on : .off
-        formatBarButton.contentTintColor = formatBarButton.state == .on ? .controlAccentColor : .secondaryLabelColor
         formatBarButton.isEnabled = !collapsed
+        formatBarButton.updateTint()
+        formatBarButton.needsDisplay = true
         pinButton.setSymbol(pinned ? "pin.fill" : "pin", label: pinned ? "取消置顶" : "置顶")
         pinButton.state = pinned ? .on : .off
         pinButton.contentTintColor = pinned ? .controlAccentColor : .secondaryLabelColor
@@ -248,7 +264,9 @@ private final class NoteHeaderView: NSView {
         collapseButton.frame = NSRect(x: bounds.width - trailing - buttonWidth, y: y,
                                       width: buttonWidth, height: height)
         pinButton.frame = collapseButton.frame.offsetBy(dx: -buttonWidth, dy: 0)
-        formatBarButton.frame = pinButton.frame.offsetBy(dx: -buttonWidth, dy: 0)
+        let formatWidth: CGFloat = 32
+        formatBarButton.frame = NSRect(x: pinButton.frame.minX - formatWidth - 2, y: y,
+                                       width: formatWidth, height: height)
         let leading: CGFloat = 33      // 给系统关闭按钮留出空间
         titleLabel.frame = NSRect(x: leading, y: (bounds.height - 16) / 2,
                                   width: max(0, formatBarButton.frame.minX - leading - 6), height: 16)
@@ -321,16 +339,72 @@ private final class NoteHeaderView: NSView {
     @objc private func toggleFormatBar() { panel?.toggleFormatBar() }
 }
 
-private final class NoteHeaderButton: NSButton {
+private class NoteHeaderButton: NSButton {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    func setSymbol(_ name: String, label: String) {
+    func setSymbol(_ name: String, label: String, pointSize: CGFloat = 11) {
         let symbol = NSImage(systemSymbolName: name, accessibilityDescription: label)?
-            .withSymbolConfiguration(.init(pointSize: 11, weight: .semibold))
+            .withSymbolConfiguration(.init(pointSize: pointSize, weight: .semibold))
         image = symbol
         alternateImage = symbol
         toolTip = label
         setAccessibilityLabel(label)
+    }
+}
+
+private final class FormatBarButton: NoteHeaderButton {
+    private var hoverArea: NSTrackingArea?
+    private var isHovered = false
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let isDark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        if isEnabled && (state == .on || isHovered) {
+            let fill: NSColor
+            if state == .on {
+                fill = isDark
+                    ? NSColor(srgbRed: 76/255, green: 139/255, blue: 245/255, alpha: 0.24)
+                    : NSColor(srgbRed: 230/255, green: 240/255, blue: 1, alpha: 1)
+            } else {
+                fill = NSColor(white: isDark ? 1 : 0, alpha: isDark ? 0.09 : 0.06)
+            }
+            fill.setFill()
+            let rect = bounds.insetBy(dx: 1, dy: 1)
+            NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6).fill()
+        }
+        super.draw(dirtyRect)
+    }
+
+    func updateTint() {
+        let isDark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        contentTintColor = state == .on
+            ? (isDark ? NSColor(srgbRed: 139/255, green: 184/255, blue: 1, alpha: 1)
+                      : NSColor(srgbRed: 22/255, green: 93/255, blue: 1, alpha: 1))
+            : .labelColor
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateTint()
+        needsDisplay = true
     }
 }
 

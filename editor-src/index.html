@@ -102,218 +102,331 @@
       ::-webkit-scrollbar-thumb:hover { background: rgba(128, 128, 128, 0.55); }
       ::-webkit-scrollbar-track { background: transparent; }
 
+      /* 选字浮条、停靠栏和菜单使用同一组表面及状态颜色。 */
+      :is(.fn-toolbar, .fn-dock, .fn-format-popover) {
+        --fn-format-surface: rgba(255, 255, 255, 0.92);
+        --fn-format-filter: blur(18px) saturate(160%);
+        --fn-format-line: rgba(28, 32, 38, 0.09);
+        --fn-format-shadow: 0 8px 24px rgba(15, 23, 42, 0.11),
+                            0 1px 3px rgba(15, 23, 42, 0.06);
+        --fn-format-text: #1f2329;
+        --fn-format-muted: #5c6470;
+        --fn-format-hover: rgba(15, 23, 42, 0.06);
+        --fn-format-divider: rgba(15, 23, 42, 0.10);
+        --fn-format-active-fill: #e6f0ff;
+        --fn-format-active-text: #165dff;
+        --fn-format-mark-width: 27px;
+        --fn-format-gap: 3px;
+        --fn-format-trigger-padding: 5px;
+        box-sizing: border-box;
+        border: 1px solid var(--fn-format-line);
+        background: var(--fn-format-surface);
+        -webkit-backdrop-filter: var(--fn-format-filter);
+        backdrop-filter: var(--fn-format-filter);
+        box-shadow: var(--fn-format-shadow);
+        color: var(--fn-format-text);
+        font: 12px/1.25 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+        color-scheme: light;
+        user-select: none;
+      }
+      :is(.fn-toolbar, .fn-dock, .fn-format-popover).dark {
+        --fn-format-surface: rgba(34, 38, 46, 0.90);
+        --fn-format-filter: blur(18px) saturate(150%);
+        --fn-format-line: rgba(255, 255, 255, 0.11);
+        --fn-format-shadow: 0 10px 28px rgba(0, 0, 0, 0.38);
+        --fn-format-text: #f0f3f7;
+        --fn-format-muted: #a7b1c2;
+        --fn-format-hover: rgba(255, 255, 255, 0.09);
+        --fn-format-divider: rgba(255, 255, 255, 0.12);
+        --fn-format-active-fill: rgba(76, 139, 245, 0.24);
+        --fn-format-active-text: #8bb8ff;
+        color-scheme: dark;
+      }
+
+      .fn-toolbar {
+        position: fixed;
+        z-index: 50;
+        display: flex;
+        align-items: center;
+        width: max-content;
+        max-width: calc(100vw - 12px);
+        height: 36px;
+        padding: 4px 6px;
+        border-radius: 10px;
+      }
       .fn-dock {
-        --surface: #f7f8fa;
-        --menu: #fff;
-        --text: #22262d;
-        --muted: #505a6a;
-        --line: #dce0e7;
-        --hover: #e9edf4;
-        --selected: #dceafe;
-        --selected-text: #174286;
-        --focus: #3178d7;
         position: relative;
         z-index: 10;
         flex: none;
-        display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        gap: 4px 7px;
-        padding: 5px 8px;
-        border-bottom: 1px solid var(--line);
-        background: var(--surface);
-        color: var(--text);
-        font: 12px/1.2 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
-        box-sizing: border-box;
+        padding: 4px 8px;
+        border-width: 0 0 1px;
       }
-      .fn-dock.dark {
-        --surface: #23262b;
-        --menu: #282c33;
-        --text: #f0f2f6;
-        --muted: #b5bfce;
-        --line: #424954;
-        --hover: #363e4a;
-        --selected: #344c75;
-        --selected-text: #e0ebff;
-        --focus: #87b5ff;
-      }
-      .fn-dock-group, .fn-dock-size, .fn-dock-marks, .fn-dock-color-pickers {
+      .fn-format-row, .fn-format-group {
         display: flex;
         align-items: center;
+        min-width: 0;
       }
-      .fn-dock-group { gap: 4px; }
-      .fn-dock-inline { gap: 6px; }
-      .fn-dock-marks { gap: 1px; }
-      .fn-dock-color-pickers { gap: 3px; }
-      .fn-dock-size {
-        border: 1px solid var(--line);
-        border-radius: 5px;
+      .fn-format-row { gap: var(--fn-format-gap); }
+      .fn-toolbar .fn-format-row { max-width: 100%; }
+      .fn-toolbar .fn-format-group:first-child { flex-shrink: 1; }
+      .fn-dock .fn-format-row { flex-wrap: wrap; row-gap: 2px; }
+      .fn-format-group { flex-shrink: 0; }
+      .fn-dock .fn-format-group:first-child { gap: 2px; }
+      .fn-format-separator {
+        width: 1px;
+        height: 16px;
+        flex: none;
+        background: var(--fn-format-divider);
       }
-      .fn-dock-btn, .fn-dock-option {
-        color: inherit;
-        background: transparent;
+
+      :is(.fn-format-button, .fn-format-option, .fn-format-reset) {
         border: 0;
+        border-radius: 6px;
+        background: transparent;
+        color: inherit;
         font: inherit;
         cursor: pointer;
       }
-      .fn-dock-btn {
+      .fn-format-button {
         display: inline-flex;
         align-items: center;
         justify-content: center;
-        gap: 4px;
-        min-width: 23px;
-        min-height: 24px;
-        padding: 0 4px;
-        border-radius: 4px;
+        flex: none;
+        gap: 3px;
+        height: 28px;
+        min-width: 0;
+        padding: 0 var(--fn-format-trigger-padding);
         white-space: nowrap;
       }
-      .fn-dock-btn:not(:disabled):hover, .fn-dock-option:hover { background: var(--hover); }
-      .fn-dock-btn[aria-pressed="true"], .fn-dock-btn[aria-expanded="true"],
-      .fn-dock-option[aria-pressed="true"] {
-        background: var(--selected);
-        color: var(--selected-text);
+      :is(.fn-format-button, .fn-format-option, .fn-format-reset):not(:disabled):hover {
+        background: var(--fn-format-hover);
       }
-      .fn-dock button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
-      .fn-dock-btn:disabled { opacity: 0.45; cursor: default; }
-      .fn-dock-size-value {
-        min-width: 31px;
-        text-align: center;
-        font-variant-numeric: tabular-nums;
-        color: var(--muted);
-        user-select: none;
+      :is(.fn-format-button, .fn-format-option, .fn-format-reset)[aria-pressed="true"],
+      :is(.fn-format-button, .fn-format-option)[aria-expanded="true"] {
+        background: var(--fn-format-active-fill);
+        color: var(--fn-format-active-text);
       }
-      .fn-dock-picker { padding-inline: 6px; border: 1px solid var(--line); }
-      .fn-dock-picker > span:first-child {
+      :is(.fn-toolbar, .fn-dock, .fn-format-popover) button:focus-visible {
+        outline: 2px solid var(--fn-format-active-text);
+        outline-offset: -2px;
+      }
+      .fn-format-button:disabled { opacity: 0.4; cursor: default; }
+      .fn-format-mark {
+        width: var(--fn-format-mark-width);
+        padding: 0;
+        font-size: 13px;
+        font-weight: 650;
+      }
+      .fn-format-mark[data-style="bold"] { font-weight: 800; }
+      .fn-format-mark[data-style="italic"] { font-style: italic; }
+      .fn-format-mark[data-style="underline"] {
+        text-decoration: underline;
+        text-underline-offset: 2px;
+      }
+      .fn-format-mark[data-style="strike"] { text-decoration: line-through; }
+      .fn-format-mark[data-style="code"] { font: 11px Menlo, monospace; }
+      .fn-format-trigger { font-weight: 550; }
+      .fn-toolbar :is(.fn-format-block, .fn-format-language) {
+        flex: 0 1 auto;
+        max-width: 74px;
+      }
+      .fn-format-trigger-label {
+        min-width: 0;
         overflow: hidden;
         text-overflow: ellipsis;
       }
-      .fn-dock-font { justify-content: space-between; width: 83px; }
-      .fn-dock-block { justify-content: space-between; width: 84px; }
-      .fn-dock-chevron {
+      .fn-format-chevron {
         width: 5px;
         height: 5px;
-        margin: -2px 1px 0 1px;
         flex: none;
+        margin: -2px 1px 0;
         border: solid currentColor;
         border-width: 0 1px 1px 0;
+        opacity: 0.72;
         transform: rotate(45deg);
       }
-      .fn-dock-marks [data-style="bold"] { font-weight: 700; }
-      .fn-dock-marks [data-style="italic"] { font-style: italic; }
-      .fn-dock-marks [data-style="underline"] { text-decoration: underline; }
-      .fn-dock-marks [data-style="strike"] { text-decoration: line-through; }
-      .fn-dock-marks [data-style="code"] { font-family: Menlo, monospace; font-size: 11px; }
-      .fn-dock-color-icon {
-        font-size: 10px;
+      .fn-format-text-icon {
+        min-width: 12px;
+        padding: 0 1px;
+        border-bottom: 2px solid var(--sample, currentColor);
         font-weight: 700;
         line-height: 12px;
         text-align: center;
-        min-width: 10px;
-        border-bottom: 2px solid var(--sample, currentColor);
       }
-      .fn-dock-color-pickers button:last-child .fn-dock-color-icon {
-        background: var(--sample, transparent);
-        border-color: transparent;
-        border-radius: 2px;
+      .fn-format-highlight-icon {
+        display: inline-grid;
+        place-items: center;
+        width: 15px;
+        height: 15px;
+        border-radius: 4px;
+        background: var(--sample, var(--fn-format-hover));
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 1;
       }
-      .fn-dock-color-pickers button:last-child .fn-dock-color-icon[style]:not([style=""]) {
-        color: #262626;
-      }
-      .fn-dock-popover {
-        position: absolute;
-        top: calc(100% + 4px);
-        left: 8px;
-        z-index: 1;
-        box-sizing: border-box;
-        max-width: calc(100% - 16px);
-        max-height: clamp(43px, calc(100vh - 105px), 224px);
-        min-width: 145px;
-        padding: 4px;
+      .fn-format-highlight-icon.has-color { color: #22262d; }
+
+      .fn-format-popover {
+        position: fixed;
+        z-index: 60;
+        width: max-content;
+        max-width: calc(100vw - 16px);
+        max-height: calc(100vh - 16px);
+        padding: 5px;
         overflow-y: auto;
-        border: 1px solid var(--line);
-        border-radius: 7px;
-        background: var(--menu);
-        color: var(--text);
-        box-shadow: 0 3px 15px rgba(0, 0, 0, 0.18);
+        overscroll-behavior: contain;
+        border-radius: 10px;
       }
-      .fn-dock-popover-colors {
-        left: auto;
-        right: 8px;
-        display: flex;
-        gap: 5px;
-        padding: 7px;
-        min-width: auto;
+      .fn-format-options {
+        display: grid;
+        gap: 2px;
+        min-width: 120px;
       }
-      .fn-dock-options { display: grid; grid-template-columns: repeat(2, minmax(72px, 1fr)); gap: 2px; }
-      .fn-dock-option {
+      .fn-format-option {
+        box-sizing: border-box;
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 12px;
+        gap: 3px;
         width: 100%;
-        min-height: 23px;
-        padding: 3px 6px;
-        border-radius: 4px;
+        min-width: 0;
+        height: 28px;
+        padding: 0 7px;
+        text-align: start;
+        white-space: nowrap;
+      }
+      .fn-format-option-check {
+        flex: none;
+        color: var(--fn-format-active-text);
+        font: 600 12px/1 -apple-system, BlinkMacSystemFont, sans-serif;
+      }
+
+      .fn-format-palette { padding: 5px 9px 9px; }
+      .fn-format-palette-head,
+      .fn-format-size-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        min-height: 28px;
+        color: var(--fn-format-muted);
+      }
+      .fn-format-palette-head { padding-inline: 2px; }
+      .fn-format-reset {
+        height: 28px;
+        padding: 0 5px;
+        font-size: 11px;
+        color: var(--fn-format-muted);
+        white-space: nowrap;
+      }
+      .fn-format-reset:hover { color: var(--fn-format-text); }
+      .fn-format-swatches {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+        padding: 4px 2px 2px;
+      }
+      .fn-format-swatch {
+        box-sizing: border-box;
+        width: 20px;
+        height: 20px;
+        flex: none;
+        padding: 0;
+        border: 1px solid rgba(28, 32, 38, 0.12);
+        border-radius: 6px;
+        background: var(--swatch);
+        transition: transform 120ms ease;
+        cursor: pointer;
+      }
+      .fn-format-palette.dark .fn-format-swatch { border-color: rgba(255, 255, 255, 0.20); }
+      .fn-format-swatch:hover { transform: scale(1.10); }
+      .fn-format-swatch[aria-pressed="true"],
+      .fn-format-palette .fn-format-swatch:focus-visible {
+        outline: 2px solid var(--fn-format-active-text);
+        outline-offset: 1px;
+      }
+
+      .fn-format-typography { width: 210px; padding: 6px; }
+      .fn-format-size-row { padding: 0 3px 4px 6px; }
+      .fn-format-stepper {
+        display: flex;
+        align-items: center;
+        gap: 1px;
+        border-radius: 6px;
+        background: var(--fn-format-hover);
+      }
+      .fn-format-stepper .fn-format-button {
+        width: 27px;
+        padding: 0;
+        font-size: 13px;
+      }
+      .fn-format-size {
+        min-width: 32px;
+        color: var(--fn-format-text);
+        text-align: center;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+      .fn-format-typography .fn-format-options {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 2px;
+      }
+      .fn-format-popover-footer {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
+        gap: 2px;
+        margin-top: 4px;
+        padding-top: 4px;
+        border-top: 1px solid var(--fn-format-divider);
+      }
+      .fn-format-popover-footer :is(.fn-format-button, .fn-format-option, .fn-format-reset) {
+        justify-content: flex-start;
+        width: 100%;
+        padding: 0 7px;
         text-align: start;
       }
-      .fn-dock-menu-separator { border-top: 1px solid var(--line); margin: 3px; }
-      .fn-dock .fn-tb-swatch { border-color: var(--muted); }
-      .fn-dock .fn-tb-swatch.on { border-color: var(--menu); outline-color: var(--focus); }
+      .fn-format-popover-footer .fn-format-option:last-child:nth-child(2) {
+        color: var(--fn-format-active-text);
+      }
 
-      /* ── 格式工具栏 ────────────────────────────────────── */
-      .fn-toolbar {
-        position: fixed;
-        transform: translate(-50%, calc(-100% - 8px));
-        z-index: 50;
-        padding: 6px 8px;
-        border-radius: 9px;
-        background: rgba(38, 38, 42, 0.96);
-        box-shadow: 0 6px 22px rgba(0, 0, 0, 0.30);
-        display: flex;
-        flex-direction: column;
-        gap: 4px;
-        box-sizing: border-box;
-        width: max-content;
-        max-width: calc(100vw - 16px);
+      @media (min-width: 341px) and (max-width: 420px) {
+        .fn-dock .fn-format-row {
+          display: grid;
+          grid-template-columns: max-content 1px minmax(0, max-content);
+          column-gap: 7px;
+        }
+        .fn-dock [data-group="typography"] { grid-area: 1 / 1; }
+        .fn-dock [data-after="typography"] { grid-area: 1 / 2; }
+        .fn-dock [data-group="paragraph"] { grid-area: 1 / 3; }
+        .fn-dock [data-after="paragraph"] { display: none; }
+        .fn-dock [data-group="marks"] { grid-area: 2 / 1; }
+        .fn-dock [data-after="marks"] { grid-area: 2 / 2; }
+        .fn-dock [data-group="colors"] { grid-area: 2 / 3; }
       }
-      /* 选区太靠上时改成挂在选区下方，否则工具栏会顶出窗口 */
-      .fn-toolbar.below { transform: translate(-50%, 8px); }
-      .fn-tb-row { display: flex; align-items: center; gap: 3px; flex-wrap: wrap; }
-      .fn-tb-colors { gap: 2px; }
-      .fn-tb-btn {
-        min-width: 22px; height: 22px; padding: 0 5px;
-        border: 0; border-radius: 5px;
-        background: rgba(255, 255, 255, 0.10);
-        color: #f2f2f5;
-        font-size: 11px; font-weight: 600; line-height: 1;
-        cursor: pointer;
+      @media (max-width: 340px) {
+        .fn-toolbar {
+          --fn-format-mark-width: 24px;
+          --fn-format-gap: 2px;
+          --fn-format-trigger-padding: 3px;
+          padding-inline: 4px;
+        }
+        .fn-toolbar .fn-format-button { gap: 2px; }
+        .fn-toolbar .fn-format-block { max-width: 52px; }
+        .fn-toolbar .fn-format-language { max-width: 48px; }
+        .fn-dock { padding-inline: 5px; }
+        .fn-dock .fn-format-separator { display: none; }
       }
-      .fn-tb-btn:hover { background: rgba(255, 255, 255, 0.24); }
-      .fn-tb-btn.on {
-        background: #c6d5ff;
-        color: #17264a;
+      @media (max-width: 300px) {
+        .fn-toolbar {
+          --fn-format-mark-width: 22px;
+          --fn-format-gap: 1px;
+          --fn-format-trigger-padding: 2px;
+        }
+        .fn-toolbar .fn-format-chevron { margin-inline: 0; }
       }
-      .fn-tb-wide { font-weight: 500; }
-      .fn-tb-label {
-        color: rgba(255, 255, 255, 0.60);
-        font-size: 10px; margin: 0 2px 0 4px;
-        font-family: var(--fn-font-family);
-      }
-      .fn-tb-swatch {
-        width: 16px; height: 16px; padding: 0;
-        border: 1px solid rgba(255, 255, 255, 0.30);
-        border-radius: 50%;
-        background: var(--swatch, linear-gradient(135deg, transparent 44%, #e05252 46% 54%, transparent 56%));
-        cursor: pointer;
-      }
-      .fn-tb-swatch:hover { border-color: #fff; transform: scale(1.15); }
-      .fn-tb-swatch.on {
-        border-color: #24242a;
-        outline: 2px solid #fff;
-      }
-      .fn-tb-sep {
-        width: 1px; height: 14px; margin: 0 3px;
-        background: rgba(255, 255, 255, 0.20);
+      @media (prefers-reduced-motion: reduce) {
+        .fn-format-swatch { transition: none; }
       }
     </style>
   </head>

@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { useCreateBlockNote } from "@blocknote/react";
 import { BlockNoteView } from "@blocknote/mantine";
@@ -25,6 +26,7 @@ const log = (text) => post({ type: "log", text });
 // 左右内边距、正文下方的空区都命中编辑器根元素，正好落在这个定义里。
 function isBlankTarget(el) {
   if (!el || typeof el.closest !== "function") return false;
+  if (el.closest(".fn-toolbar, .fn-dock, .fn-format-popover")) return false;
   if (!el.closest(".bn-container")) return false;      // 不在编辑区
   if (el.closest(".bn-block-content, button, [role='button']")) return false;
   return true;
@@ -99,11 +101,11 @@ function requestUpload(file) {
 // 结构仍然交给 BlockNote；颜色、高亮和它会丢弃的下划线由内联样式保留。
 
 const TEXT_COLORS = [
-  ["default", "默认"], ["red", "红"], ["orange", "橙"], ["yellow", "黄"],
+  ["red", "红"], ["orange", "橙"], ["yellow", "黄"],
   ["green", "绿"], ["blue", "蓝"], ["purple", "紫"], ["pink", "粉"], ["gray", "灰"],
 ];
 const HIGHLIGHT_COLORS = [
-  ["default", "无"], ["red", "红"], ["orange", "橙"], ["yellow", "黄"],
+  ["red", "红"], ["orange", "橙"], ["yellow", "黄"],
   ["green", "绿"], ["blue", "蓝"], ["purple", "紫"], ["pink", "粉"], ["gray", "灰"],
 ];
 
@@ -318,18 +320,6 @@ const BLOCK_KINDS = [
 const CODE_LANGS = ["text", "json", "markdown", "javascript", "typescript",
                     "python", "bash", "sql", "yaml", "xml", "css", "go", "rust", "java"];
 
-function ColorSwatches({ style, labelPrefix, colors, palette, active, onSelect }) {
-  return colors.map(([name, label]) => {
-    const pressed = (active[style] ?? "default") === name;
-    return (
-      <button key={name} type="button" className={"fn-tb-swatch" + (pressed ? " on" : "")}
-              aria-label={labelPrefix + label} aria-pressed={pressed} title={labelPrefix + label}
-              style={{ "--swatch": palette[name] }}
-              onClick={() => onSelect(style, name)} />
-    );
-  });
-}
-
 function getCursorBlock(editor) {
   try {
     return editor.getTextCursorPosition()?.block ?? null;
@@ -342,10 +332,142 @@ function blockMatches(block, kind, props) {
   return block?.type === kind && (kind !== "heading" || block.props.level === props.level);
 }
 
-function DockToolbar({ editor, dark, typography, onTypographyChange }) {
-  const [context, setContext] = useState({ block: null, active: {}, editable: true });
+const FORMAT_GUTTER = 6;
+const FORMAT_GAP = 6;
+
+function clamp(value, min, max) {
+  return Math.max(min, Math.min(value, max));
+}
+
+function useFloatingPosition(ref, rect) {
+  const [position, setPosition] = useState(null);
+
+  useLayoutEffect(() => {
+    if (!rect || !ref.current) return;
+    const { width, height } = ref.current.getBoundingClientRect();
+    const maxLeft = window.innerWidth - width - FORMAT_GUTTER;
+    const above = rect.top - FORMAT_GAP - FORMAT_GUTTER;
+    const below = window.innerHeight - rect.bottom - FORMAT_GAP - FORMAT_GUTTER;
+    const top = above >= height || above > below
+      ? rect.top - FORMAT_GAP - height
+      : rect.bottom + FORMAT_GAP;
+    setPosition({
+      left: clamp(rect.left + rect.width / 2 - width / 2, FORMAT_GUTTER, maxLeft),
+      top: clamp(top, FORMAT_GUTTER, window.innerHeight - height - FORMAT_GUTTER),
+    });
+  }, [rect, ref]);
+
+  return position;
+}
+
+function FormatPopover({ kind, anchor, dark, toolbarPosition, popoverRef, children }) {
+  const [position, setPosition] = useState(null);
+
+  useLayoutEffect(() => {
+    const reposition = () => {
+      if (!popoverRef.current || !anchor.isConnected) return;
+      const trigger = anchor.getBoundingClientRect();
+      const surface = popoverRef.current;
+      const { width } = surface.getBoundingClientRect();
+      const height = surface.scrollHeight + surface.offsetHeight - surface.clientHeight;
+      const above = trigger.top - FORMAT_GAP - FORMAT_GUTTER;
+      const below = window.innerHeight - trigger.bottom - FORMAT_GAP - FORMAT_GUTTER;
+      const opensBelow = below >= height || below >= above;
+      const maxHeight = Math.max(0, opensBelow ? below : above);
+      const top = opensBelow
+        ? trigger.bottom + FORMAT_GAP
+        : trigger.top - FORMAT_GAP - Math.min(height, maxHeight);
+      setPosition({
+        maxHeight,
+        top,
+        left: clamp(trigger.left, FORMAT_GUTTER, window.innerWidth - width - FORMAT_GUTTER),
+      });
+    };
+    reposition();
+    window.addEventListener("resize", reposition);
+    return () => window.removeEventListener("resize", reposition);
+  }, [anchor, popoverRef, toolbarPosition]);
+
+  const isColor = kind === "textColor" || kind === "backgroundColor";
+  const variant = isColor ? " fn-format-palette" : kind === "typography" ? " fn-format-typography" : "";
+  const label = {
+    textColor: "字色选项", backgroundColor: "高亮选项", block: "段落字样选项",
+    language: "代码语言选项", typography: "字体与字号",
+  }[kind];
+
+  return createPortal(
+    <div ref={popoverRef} className={"fn-format-popover" + variant + (dark ? " dark" : "")}
+         data-format-menu={kind} role="group" aria-label={label}
+         style={position ?? { visibility: "hidden", left: 0, top: 0 }}
+         onMouseDown={(event) => event.preventDefault()}>
+      {children}
+    </div>,
+    document.body,
+  );
+}
+
+function FormatOption({ label, selected, css, onClick }) {
+  return (
+    <button type="button" className="fn-format-option" aria-pressed={selected} onClick={onClick}>
+      <span style={css ? { fontFamily: css } : undefined}>{label}</span>
+      <span className="fn-format-option-check" aria-hidden="true">{selected ? "✓" : ""}</span>
+    </button>
+  );
+}
+
+function FontSizeStepper({ size, inheritsSize, editable, onChange }) {
+  const change = (delta) => {
+    const next = clamp(Math.round(size) + delta, 12, 26);
+    if (next !== size) onChange({ size: next });
+  };
+  return (
+    <div className="fn-format-stepper">
+      <button type="button" className="fn-format-button" aria-label="减小字号" title="减小字号"
+              disabled={!editable || size <= 12} onClick={() => change(-1)}>−</button>
+      <output className="fn-format-size" title={inheritsSize ? "字号跟随全局" : "当前笔记字号"}>{size}pt</output>
+      <button type="button" className="fn-format-button" aria-label="增大字号" title="增大字号"
+              disabled={!editable || size >= 26} onClick={() => change(1)}>+</button>
+    </div>
+  );
+}
+
+function FormatPalette({ kind, active, onSelect }) {
+  const text = kind === "textColor";
+  const title = text ? "字色" : "高亮";
+  const colors = text ? TEXT_COLORS : HIGHLIGHT_COLORS;
+  const palette = text ? COLOR_HEX : HIGHLIGHT_HEX;
+  const current = active[kind] ?? "default";
+
+  return (
+    <>
+      <div className="fn-format-palette-head">
+        <span>{title}</span>
+        <button type="button" className="fn-format-reset" aria-pressed={current === "default"}
+                onClick={() => onSelect("default")}>恢复默认</button>
+      </div>
+      <div className="fn-format-swatches">
+        {colors.map(([name, label]) => {
+          const accessibleLabel = (text ? "文字" : "高亮") + label;
+          return (
+            <button key={name} type="button" className="fn-format-swatch"
+                    aria-label={accessibleLabel} aria-pressed={current === name} title={accessibleLabel}
+                    style={{ "--swatch": palette[name] }} onClick={() => onSelect(name)} />
+          );
+        })}
+      </div>
+    </>
+  );
+}
+
+function FormatToolbar({ editor, dark, typography, onTypographyChange, selection, onPin }) {
+  const floating = Boolean(selection);
+  const [context, setContext] = useState({ block: null, active: {}, editable: editor.isEditable });
   const [menu, setMenu] = useState(null);
   const toolbarRef = useRef(null);
+  const popoverRef = useRef(null);
+  const position = useFloatingPosition(toolbarRef, selection?.rect);
+  const menuOpen = Boolean(menu);
+
   const update = useCallback(() => {
     setContext({
       block: getCursorBlock(editor),
@@ -362,28 +484,42 @@ function DockToolbar({ editor, dark, typography, onTypographyChange }) {
   }, [editor, update]);
 
   useEffect(() => {
-    if (!menu) return;
+    if (!menuOpen) return;
+    const dismissMenu = () => setMenu(null);
     const dismiss = (event) => {
-      if (!toolbarRef.current?.contains(event.target)) setMenu(null);
+      if (toolbarRef.current?.contains(event.target) || popoverRef.current?.contains(event.target)) return;
+      // 首次点外部只关闭浮层，保留正文选区。之后的点击照常交给编辑器。
+      if (event.button === 0) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      dismissMenu();
     };
     const escape = (event) => {
       if (event.key !== "Escape") return;
-      event.stopPropagation();
-      setMenu(null);
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      dismissMenu();
     };
+    post({ type: "formatMenuState", open: true });
     document.addEventListener("pointerdown", dismiss, true);
-    document.addEventListener("keydown", escape, true);
+    window.addEventListener("keydown", escape, true);
+    window.addEventListener("fn-dismiss-format-menu", dismissMenu);
     return () => {
       document.removeEventListener("pointerdown", dismiss, true);
-      document.removeEventListener("keydown", escape, true);
+      window.removeEventListener("keydown", escape, true);
+      window.removeEventListener("fn-dismiss-format-menu", dismissMenu);
+      post({ type: "formatMenuState", open: false });
     };
-  }, [menu]);
+  }, [menuOpen]);
 
-  const { block, active, editable } = context;
+  const { active, editable } = context;
+  const block = selection?.block ?? context.block;
+  const language = block?.type === "codeBlock" ? (block.props.language || "text") : null;
+  const activeKind = BLOCK_KINDS.find(([kind, , props]) => blockMatches(block, kind, props));
   const { family, size, inheritsFamily, inheritsSize, fonts } = typography;
   const fontLabel = fonts.find(({ id }) => id === family)?.label ?? "字体";
-  const activeKind = BLOCK_KINDS.find(([kind, , props]) => blockMatches(block, kind, props));
-  const language = block?.type === "codeBlock" ? (block.props.language || "text") : null;
+  const formatDisabled = !editable || Boolean(language);
 
   const apply = (action) => {
     if (!editor.isEditable) return;
@@ -403,212 +539,169 @@ function DockToolbar({ editor, dark, typography, onTypographyChange }) {
     onTypographyChange(change);
   };
 
-  const changeSize = (delta) => {
-    const next = Math.min(26, Math.max(12, Math.round(size) + delta));
-    if (next !== size) chooseTypography({ size: next });
-  };
-
-  const popoverButton = (name, label, value, className = "") => (
-    <button type="button" className={"fn-dock-btn fn-dock-picker " + className}
-            aria-label={label} aria-expanded={menu === name} title={label}
-            disabled={!editable} onClick={() => setMenu((current) => current === name ? null : name)}>
-      <span>{value}</span><span className="fn-dock-chevron" aria-hidden="true" />
-    </button>
-  );
-  const choice = (label, selected, onClick) => (
-    <button key={label} type="button" className="fn-dock-option" aria-pressed={selected}
-            onClick={onClick}>
-      <span>{label}</span><span aria-hidden="true">{selected ? "✓" : ""}</span>
+  const trigger = (kind, label, content, options = {}) => (
+    <button type="button" className={"fn-format-button fn-format-trigger" + (options.className ?? "")}
+            aria-label={label} title={label} aria-expanded={menu?.kind === kind}
+            disabled={!editable || options.disabled}
+            onClick={(event) => {
+              const anchor = event.currentTarget;
+              setMenu((open) => open?.kind === kind ? null : { kind, anchor });
+            }}>
+      {typeof content === "string" ? <span className="fn-format-trigger-label">{content}</span> : content}
+      <span className="fn-format-chevron" aria-hidden="true" />
     </button>
   );
 
-  const formatDisabled = !editable || Boolean(language);
-  const colorMenu = menu === "textColor" || menu === "backgroundColor";
+  const separator = (group) => <span className="fn-format-separator" data-after={group} aria-hidden="true" />;
+  const stepper = <FontSizeStepper size={size} inheritsSize={inheritsSize} editable={editable}
+                                  onChange={onTypographyChange} />;
 
   return (
-    <div ref={toolbarRef} className={"fn-dock" + (dark ? " dark" : "")}
-         role="toolbar" aria-label="字样与格式" onMouseDown={(event) => event.preventDefault()}>
-      <div className="fn-dock-group" role="group" aria-label="字体与字号">
-        {popoverButton("font", "字体", fontLabel, "fn-dock-font")}
-        <div className="fn-dock-size">
-          <button type="button" className="fn-dock-btn" aria-label="减小字号" title="减小字号"
-                  disabled={!editable || size <= 12} onClick={() => changeSize(-1)}>A−</button>
-          <output className="fn-dock-size-value" title={inheritsSize ? "字号跟随全局" : "当前笔记字号"}>{size}pt</output>
-          <button type="button" className="fn-dock-btn" aria-label="增大字号" title="增大字号"
-                  disabled={!editable || size >= 26} onClick={() => changeSize(1)}>A+</button>
+    <div ref={toolbarRef} className={(floating ? "fn-toolbar" : "fn-dock") + (dark ? " dark" : "")}
+         role="toolbar" aria-label={floating ? "文字格式" : "字样与格式"}
+         style={floating ? position ?? { visibility: "hidden", left: 0, top: 0 } : undefined}
+         onMouseDown={(event) => event.preventDefault()}>
+      <div className="fn-format-row">
+        {!floating && <>
+          <div className="fn-format-group" data-group="typography" role="group" aria-label="字体与字号">
+            {trigger("typography", "字体", fontLabel)}
+            {stepper}
+          </div>
+          {separator("typography")}
+        </>}
+        <div className="fn-format-group" data-group="paragraph" role="group" aria-label="段落">
+          {trigger("block", "段落字样", activeKind?.[1] ?? "正文", { className: " fn-format-block" })}
+          {language && trigger("language", "代码语言", floating ? "语言" : language, { className: " fn-format-language" })}
         </div>
-      </div>
-      <div className="fn-dock-group" role="group" aria-label="段落">
-        {popoverButton("block", "段落字样", activeKind?.[1] ?? "段落字样", "fn-dock-block")}
-        {language && popoverButton("language", "代码语言", language)}
-      </div>
-      <div className="fn-dock-group fn-dock-inline" role="group" aria-label="文字格式与色彩">
-        <div className="fn-dock-marks">
+        {separator("paragraph")}
+        <div className="fn-format-group" data-group="marks" role="group" aria-label="文字样式">
           {INLINE_STYLES.map(([style, label, title]) => (
-            <button key={style} type="button" className="fn-dock-btn" data-style={style}
+            <button key={style} type="button" className="fn-format-button fn-format-mark" data-style={style}
                     aria-label={title} aria-pressed={!!active[style]} title={title}
                     disabled={formatDisabled} onClick={() => apply(() => editor.toggleStyles({ [style]: true }))}>
               {label}
             </button>
           ))}
         </div>
-        <div className="fn-dock-color-pickers">
-          {[
-            ["textColor", "字色", COLOR_HEX], ["backgroundColor", "高亮", HIGHLIGHT_HEX],
-          ].map(([kind, label, palette]) => (
-            <button key={kind} type="button" className="fn-dock-btn fn-dock-picker"
-                    aria-label={label} aria-expanded={menu === kind} title={label}
-                    disabled={formatDisabled} onClick={() => setMenu(menu === kind ? null : kind)}>
-              <span className="fn-dock-color-icon" aria-hidden="true"
-                    style={{ "--sample": palette[active[kind]] }}>{kind === "textColor" ? "A" : "a"}</span>
-              <span>{label}</span><span className="fn-dock-chevron" aria-hidden="true" />
-            </button>
-          ))}
+        {separator("marks")}
+        <div className="fn-format-group" data-group="colors" role="group" aria-label="字色与高亮">
+          {trigger("textColor", "字色", <span className="fn-format-text-icon" aria-hidden="true"
+                                            style={{ "--sample": COLOR_HEX[active.textColor] }}>A</span>,
+                   { disabled: formatDisabled })}
+          {trigger("backgroundColor", "高亮",
+                   <span className={"fn-format-highlight-icon" + (HIGHLIGHT_HEX[active.backgroundColor] ? " has-color" : "")}
+                         aria-hidden="true" style={{ "--sample": HIGHLIGHT_HEX[active.backgroundColor] }}>a</span>,
+                   { disabled: formatDisabled })}
         </div>
+        {floating && <>
+          {separator("colors")}
+          <div className="fn-format-group">
+            {trigger("typography", "字体与字号", "Aa")}
+          </div>
+        </>}
       </div>
       {menu && (
-        <div className={"fn-dock-popover" + (colorMenu ? " fn-dock-popover-colors" : "")}
-             role="group" aria-label={colorMenu ? (menu === "textColor" ? "字色选项" : "高亮选项") : "样式选项"}>
-          {menu === "font" && <>
-            {choice("跟随全局", inheritsFamily, () => chooseTypography({ family: "global" }))}
-            {fonts.map(({ id, label }) =>
-              choice(label, !inheritsFamily && family === id, () => chooseTypography({ family: id })))}
-            <div className="fn-dock-menu-separator" />
-            {choice("恢复全局默认", false, () => chooseTypography({ reset: true }))}
+        <FormatPopover key={menu.kind} kind={menu.kind} anchor={menu.anchor} dark={dark}
+                       toolbarPosition={position} popoverRef={popoverRef}>
+          {menu.kind === "typography" && <>
+            {floating && <div className="fn-format-size-row"><span>字号</span>{stepper}</div>}
+            <div className="fn-format-options">
+              <FormatOption label="跟随全局" selected={inheritsFamily}
+                            onClick={() => chooseTypography({ family: "global" })} />
+              {fonts.map(({ id, label, css }) => (
+                <FormatOption key={id} label={label} css={css} selected={!inheritsFamily && family === id}
+                              onClick={() => chooseTypography({ family: id })} />
+              ))}
+            </div>
+            <div className="fn-format-popover-footer">
+              <button type="button" className="fn-format-option"
+                      onClick={() => chooseTypography({ reset: true })}>恢复全局默认</button>
+              {floating && <button type="button" className="fn-format-option" onClick={() => {
+                setMenu(null);
+                onPin();
+              }}>固定顶部格式栏</button>}
+            </div>
           </>}
-          {menu === "block" && (
-            <div className="fn-dock-options">
-              {BLOCK_KINDS.map(([kind, label, props]) =>
-                choice(label, blockMatches(block, kind, props), () => applyAndClose(() => {
-                  const target = getCursorBlock(editor);
-                  if (target && !blockMatches(target, kind, props)) {
-                    editor.updateBlock(target, { type: kind, props });
-                  }
-                }))
-              )}
+          {menu.kind === "block" && (
+            <div className="fn-format-options">
+              {BLOCK_KINDS.map(([kind, label, props]) => (
+                <FormatOption key={label} label={label} selected={blockMatches(block, kind, props)}
+                              onClick={() => applyAndClose(() => {
+                                const target = getCursorBlock(editor);
+                                if (target && !blockMatches(target, kind, props)) {
+                                  editor.updateBlock(target, { type: kind, props });
+                                }
+                              })} />
+              ))}
             </div>
           )}
-          {menu === "language" && language && (
-            <div className="fn-dock-options">
-              {CODE_LANGS.map((item) => choice(item, item === language, () => applyAndClose(() => {
-                const target = getCursorBlock(editor);
-                if (target?.type === "codeBlock") editor.updateBlock(target, { props: { language: item } });
-              })))}
+          {menu.kind === "language" && language && (
+            <div className="fn-format-options">
+              {CODE_LANGS.map((item) => (
+                <FormatOption key={item} label={item} selected={item === language}
+                              onClick={() => applyAndClose(() => {
+                                const target = getCursorBlock(editor);
+                                if (target?.type === "codeBlock") {
+                                  editor.updateBlock(target, { props: { language: item } });
+                                }
+                              })} />
+              ))}
             </div>
           )}
-          {colorMenu && (
-            <ColorSwatches style={menu} labelPrefix={menu === "textColor" ? "文字" : "高亮"}
-                           colors={menu === "textColor" ? TEXT_COLORS : HIGHLIGHT_COLORS}
-                           palette={menu === "textColor" ? COLOR_HEX : HIGHLIGHT_HEX} active={active}
-                           onSelect={(kind, value) => applyAndClose(() => editor.addStyles({ [kind]: value }))} />
+          {(menu.kind === "textColor" || menu.kind === "backgroundColor") && (
+            <FormatPalette kind={menu.kind} active={active}
+                           onSelect={(value) => applyAndClose(() => editor.addStyles({ [menu.kind]: value }))} />
           )}
-        </div>
+        </FormatPopover>
       )}
     </div>
   );
 }
 
-function FnFormatToolbar({ editor }) {
+function DockToolbar(props) {
+  return <FormatToolbar {...props} />;
+}
+
+function FnFormatToolbar({ editor, typography, ...props }) {
   const [selection, setSelection] = useState(null);
   const update = useCallback(() => {
-    const sel = window.getSelection();
+    const selected = window.getSelection();
     const root = document.querySelector(".bn-editor");
-    if (!editor.isEditable || !sel || sel.isCollapsed || !sel.rangeCount || !root) {
+    if (!editor.isEditable || !selected || selected.isCollapsed || !selected.rangeCount || !root) {
       setSelection(null);
       return;
     }
-    const range = sel.getRangeAt(0);
+    const range = selected.getRangeAt(0);
     const rect = range.getBoundingClientRect();
-    if (!root.contains(range.commonAncestorContainer) || (!rect.width && !rect.height)) {
+    if (!root.contains(range.commonAncestorContainer) || (!rect.width && !rect.height) ||
+        rect.bottom <= 0 || rect.top >= window.innerHeight) {
       setSelection(null);
       return;
     }
     const blocks = editor.getSelection()?.blocks;
-    const block = blocks?.length === 1 ? blocks[0] : null;
-    const codeBlock = block?.type === "codeBlock" ? block : null;
-    const below = rect.top < 140;
-    const half = Math.min(218, window.innerWidth / 2);
-    const x = Math.min(Math.max(rect.left + rect.width / 2, half), window.innerWidth - half);
-    setSelection({
-      x, y: below ? rect.bottom : rect.top, below, codeBlock,
-      active: editor.getActiveStyles(),
-    });
+    setSelection({ rect, block: blocks?.length === 1 ? blocks[0] : null });
   }, [editor]);
 
+  useLayoutEffect(() => {
+    update();
+  }, [update, typography.family, typography.size]);
+
   useEffect(() => {
-    const unsubscribe = editor.onSelectionChange(update);
+    const tiptap = editor._tiptapEditor;
+    tiptap.on("transaction", update);
     document.addEventListener("selectionchange", update);
+    document.addEventListener("scroll", update, true);
     window.addEventListener("resize", update);
     return () => {
-      unsubscribe();
+      tiptap.off("transaction", update);
       document.removeEventListener("selectionchange", update);
+      document.removeEventListener("scroll", update, true);
       window.removeEventListener("resize", update);
     };
   }, [editor, update]);
 
   if (!selection) return null;
-  const { x, y, below, active, codeBlock } = selection;
-
-  const hold = (fn) => (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    if (!editor.isEditable) return;
-    fn();
-    update();
-  };
-  const style = (s) => hold(() => editor.toggleStyles({ [s]: true }));
-  const setColor = (key, value) => {
-    if (!editor.isEditable) return;
-    editor.addStyles({ [key]: value });
-    update();
-  };
-  const setBlock = (kind, props) => hold(() => {
-    const b = editor.getTextCursorPosition?.()?.block;
-    if (b) editor.updateBlock(b, { type: kind, props: { ...(props || {}) } });
-  });
-
-  return (
-    <div className={"fn-toolbar" + (below ? " below" : "")}
-         role="toolbar" aria-label="文字格式"
-         style={{ left: x, top: y }}
-         onMouseDown={(e) => e.preventDefault()}>
-      <div className="fn-tb-row">
-        {INLINE_STYLES.map(([key, label, title]) => (
-          <button key={key} className={"fn-tb-btn" + (active[key] ? " on" : "")}
-                  aria-pressed={!!active[key]} title={title} onClick={style(key)}>{label}</button>
-        ))}
-        <span className="fn-tb-sep" />
-        {BLOCK_KINDS.filter(([kind]) => !kind.endsWith("ListItem")).map(([kind, label, props]) => (
-          <button key={label} className="fn-tb-btn fn-tb-wide"
-                  onClick={setBlock(kind, props)} title={"转为" + label}>{label}</button>
-        ))}
-      </div>
-      <div className="fn-tb-row fn-tb-colors">
-        <span className="fn-tb-label">字色</span>
-        <ColorSwatches style="textColor" labelPrefix="文字" colors={TEXT_COLORS}
-                       palette={COLOR_HEX} active={active} onSelect={setColor} />
-        <span className="fn-tb-sep" />
-        <span className="fn-tb-label">高亮</span>
-        <ColorSwatches style="backgroundColor" labelPrefix="高亮" colors={HIGHLIGHT_COLORS}
-                       palette={HIGHLIGHT_HEX} active={active} onSelect={setColor} />
-      </div>
-      {codeBlock && (
-        <div className="fn-tb-row">
-          <span className="fn-tb-label">代码语言</span>
-          {CODE_LANGS.map((language) => {
-            const pressed = codeBlock.props.language === language;
-            return (
-              <button key={language} className={"fn-tb-btn" + (pressed ? " on" : "")}
-                      aria-pressed={pressed} title={"代码块语言 " + language}
-                      onClick={hold(() => editor.updateBlock(codeBlock.id, { props: { language } }))}>
-                {language}
-              </button>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
+  return <FormatToolbar {...props} editor={editor} typography={typography} selection={selection} />;
 }
 
 function App() {
@@ -708,6 +801,9 @@ function App() {
       },
       setFormatBarVisible(visible) {
         setFormatBarVisible(Boolean(visible));
+      },
+      dismissFormatMenu() {
+        window.dispatchEvent(new Event("fn-dismiss-format-menu"));
       },
       setNoteTypography(value) {
         setTypography(value);
@@ -897,8 +993,15 @@ function App() {
         const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
         const pm = editor._tiptapEditor;
         const toolbar = () => document.querySelector(".fn-toolbar");
-        const button = (title) => [...(toolbar()?.querySelectorAll("button") ?? [])]
-          .find((item) => item.title === title);
+        const popover = () => document.querySelector(".fn-format-popover");
+        const button = (label, surface = toolbar()) => [...(surface?.querySelectorAll("button") ?? [])]
+          .find((item) => (item.getAttribute("aria-label") || item.textContent.replace("✓", "").trim()) === label);
+        const choose = async (trigger, option) => {
+          button(trigger)?.click();
+          await wait(60);
+          button(option, popover())?.click();
+          await wait(60);
+        };
 
         const select = async (type, exactText) => {
           let range;
@@ -925,23 +1028,20 @@ function App() {
           out.ourToolbarShownOnDomSelection = !!toolbar();
           out.ourToolbarButtons = toolbar()?.querySelectorAll("button").length ?? 0;
           out.bnToolbarFoundOnDomSelection = !!document.querySelector(".bn-formatting-toolbar");
-          out.codeLanguageRowOnParagraph = !!button("代码块语言 python");
+          out.codeLanguageRowOnParagraph = !!button("代码语言");
           if (out.ourToolbarShownOnDomSelection) {
             if (adjacentText) button("粗体")?.click();
-            button("文字红")?.click();
-            await wait(100);
-            out.clickRedApplied = button("文字红")?.getAttribute("aria-pressed") === "true";
-            button("高亮黄")?.click();
-            await wait(100);
-            out.clickHighlightChanged = button("高亮黄")?.getAttribute("aria-pressed") === "true";
+            await choose("字色", "文字红");
+            out.clickRedApplied = editor.getActiveStyles().textColor === "red";
+            await choose("高亮", "高亮黄");
+            out.clickHighlightChanged = editor.getActiveStyles().backgroundColor === "yellow";
           }
           if (adjacentText && await select("paragraph", adjacentText)) {
-            button("高亮绿")?.click();
+            await choose("高亮", "高亮绿");
           }
           if (await select("codeBlock")) {
-            out.codeLanguageRowOnCodeBlock = !!button("代码块语言 python");
-            button("代码块语言 python")?.click();
-            await wait(100);
+            out.codeLanguageRowOnCodeBlock = !!button("代码语言");
+            await choose("代码语言", "python");
             out.codeLangSet = !!document.querySelector('[data-content-type="codeBlock"][data-language="python"]');
           }
         } catch (e) {
@@ -1121,7 +1221,11 @@ function App() {
         formattingToolbar={false}
         onChange={emitChange}
       />
-      {!formatBarVisible && <FnFormatToolbar editor={editor} />}
+      {!formatBarVisible && (
+        <FnFormatToolbar editor={editor} dark={dark} typography={typography}
+                         onTypographyChange={changeTypography}
+                         onPin={() => post({ type: "setFormatBar", open: true })} />
+      )}
     </div>
   );
 }

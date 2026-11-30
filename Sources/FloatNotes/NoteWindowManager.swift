@@ -96,6 +96,9 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
                 settings.setFontSize(size, for: currentID)
             }
         }
+        editor.onFormatBarRequest = { [weak panel] open in
+            panel?.setFormatBarOpen(open)
+        }
         panel.attachEditor(editor)
         applyAppearance(to: panel, editor: nil)
 
@@ -336,6 +339,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         NoteStore.shared.saveFrame(panel.frameForPersistence, for: id)
         panel.editorView?.onChange = nil
         panel.editorView?.onTypographyChange = nil
+        panel.editorView?.onFormatBarRequest = nil
         if keyNoteID == id { keyNoteID = nil }
         panels.removeValue(forKey: id)
     }

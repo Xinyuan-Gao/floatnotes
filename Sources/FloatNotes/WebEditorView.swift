@@ -23,9 +23,11 @@ final class WebEditorView: NSView {
     var onChange: ((String) -> Void)?
     var onLog: ((String) -> Void)?
     var onTypographyChange: ((String?, Double?, Bool) -> Void)?
+    var onFormatBarRequest: ((Bool) -> Void)?
 
     private var isReady = false
     private var formatBarVisible = false
+    private var formatMenuOpen = false
     private var pendingLoad: String?
     private var closeSnapshot: (id: String, completions: [(Bool, String?) -> Void])?
     private var acceptsChanges = true
@@ -172,7 +174,15 @@ final class WebEditorView: NSView {
         evaluate("void window.FloatNotes.setFormatBarVisible(\(visible));")
     }
 
-    private static let fontOptions = FontCatalog.all.map { ["id": $0.key, "label": $0.label] }
+    @discardableResult
+    func dismissFormatMenuIfOpen() -> Bool {
+        guard formatMenuOpen else { return false }
+        formatMenuOpen = false
+        evaluate("void window.FloatNotes.dismissFormatMenu();")
+        return true
+    }
+
+    private static let fontOptions = FontCatalog.all.map { ["id": $0.key, "label": $0.label, "css": $0.css] }
 
     func setNoteTypography(family: String, cssFamily: String, size: Double,
                            inheritsFamily: Bool, inheritsSize: Bool) {
@@ -325,6 +335,14 @@ extension WebEditorView: WKScriptMessageHandler {
                 onTypographyChange?(body["family"] as? String, body["size"] as? Double,
                                     body["reset"] as? Bool == true)
             }
+
+        case "setFormatBar":
+            if acceptsChanges, closeSnapshot == nil, let open = body["open"] as? Bool {
+                onFormatBarRequest?(open)
+            }
+
+        case "formatMenuState":
+            formatMenuOpen = body["open"] as? Bool == true
 
         case "closeSnapshot":
             if let id = body["id"] as? String {
