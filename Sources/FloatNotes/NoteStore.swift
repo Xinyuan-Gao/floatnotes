@@ -7,6 +7,7 @@ final class NoteStore {
 
     static let shared = NoteStore()
     static let didChange = Notification.Name("FloatNotesStoreDidChange")
+    static let appearanceDidChange = Notification.Name("FloatNotesNoteAppearanceDidChange")
 
     private var directory: URL
     private let directoryLock = NSLock()
@@ -19,12 +20,30 @@ final class NoteStore {
            !path.isEmpty {
             return normalizedDirectory(URL(fileURLWithPath: path, isDirectory: true))
         }
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        return normalizedDirectory(docs.appendingPathComponent("悬浮笔记", isDirectory: true))
+        let fm = FileManager.default
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let legacy = docs.appendingPathComponent("悬浮笔记", isDirectory: true)
+        var isDirectory = ObjCBool(false)
+        // 更名后继续使用现有笔记目录。仅在没有旧目录时使用新名称。
+        if fm.fileExists(atPath: legacy.path, isDirectory: &isDirectory), isDirectory.boolValue {
+            return normalizedDirectory(legacy)
+        }
+        return normalizedDirectory(docs.appendingPathComponent("悬页", isDirectory: true))
     }()
-    private var dirty: [String: String] = [:]
+    private struct PendingEdit {
+        var text: String
+        let baseline: ReversibleOperation.Snapshot?
+    }
+    private var dirty: [String: PendingEdit] = [:]
+    private var editorBaselines: [String: ReversibleOperation.Snapshot] = [:]
+    private var conflictIDs: [String: UUID] = [:]
+    private var attachmentUploads: Set<String> = []
+    var onConflict: ((NoteWriteConflict) -> Void)?
+
     private var flushTimer: Timer?
     private let debounce: TimeInterval = 0.4
+    private let framePersistence = WindowFramePersistence(defaults: .standard)
+    private let appearanceStore = NoteAppearanceStore(directory: NoteAppearanceStore.privateDirectory())
 
     /// 落盘失败时回调（App 层接上提示条）。界面还没准备好就先攒着。
     var onWriteError: ((String) -> Void)?
@@ -38,6 +57,10 @@ final class NoteStore {
             try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         }
         try? FileManager.default.createDirectory(at: attachmentsDir, withIntermediateDirectories: false)
+        let defaults = UserDefaults.standard
+        let legacy = Bundle.main.bundleIdentifier.map { defaults.persistentDomain(forName: $0) ?? [:] }
+            ?? defaults.dictionaryRepresentation()
+        activateAppearance(in: directory, migrating: legacy)
     }
 
     enum DirectoryChangeError: LocalizedError {
@@ -49,11 +72,11 @@ final class NoteStore {
 
         var errorDescription: String? {
             switch self {
-            case .unavailable(let url): return "文件夹不存在或不可访问：\(url.path)"
-            case .unwritable(let url): return "没有写入文件夹的权限，或文件夹无法使用：\(url.path)"
-            case .busy: return "正在处理笔记，请稍后再切换存储位置。"
-            case .unsaved: return "有笔记尚未保存。请检查当前目录的权限或可用空间后重试。"
-            case .watchingFailed(let url): return "无法监听所选文件夹的变动：\(url.path)"
+            case .unavailable(let url): return L10n.text("文件夹不存在或不可访问：\(url.path)")
+            case .unwritable(let url): return L10n.text("没有写入文件夹的权限，或文件夹无法使用：\(url.path)")
+            case .busy: return L10n.text("正在处理笔记，请稍后再切换存储位置。")
+            case .unsaved: return L10n.text("有笔记尚未保存。请检查当前目录的权限或可用空间后重试。")
+            case .watchingFailed(let url): return L10n.text("无法监听所选文件夹的变动：\(url.path)")
             }
         }
     }
@@ -100,9 +123,47 @@ final class NoteStore {
         flushTimer?.invalidate()
         flushTimer = nil
         dirty.removeAll()
+        editorBaselines.removeAll()
+        conflictIDs.removeAll()
+        attachmentUploads.removeAll()
         lastWritten.removeAll()
         selfWrites.removeAll()
         directoryLock.withLock { directory = target }
+        activateAppearance(in: target)
+    }
+
+    // MARK: - 单篇外观的私有身份
+
+    func appearanceLibraryID(create: Bool = false) -> UUID? {
+        try? appearanceStore.libraryIdentity(in: root, create: create)
+    }
+
+    func reconcileExistingAppearanceIDs(_ ids: Set<String>) {
+        let directory = root
+        for id in ids { try? appearanceStore.reconcileExistingFilename(id, in: directory) }
+    }
+
+    func appearanceIdentity(for filenameID: String) -> NoteAppearanceIdentity? {
+        try? appearanceStore.identity(for: filenameID, in: root)
+    }
+
+    func resolveAppearanceIdentity(_ identity: NoteAppearanceIdentity) -> String? {
+        try? appearanceStore.resolve(identity, in: root)
+    }
+
+    func appearanceOverrides(for identity: NoteAppearanceIdentity) -> NoteAppearanceOverrides? {
+        try? appearanceStore.overrides(for: identity, in: root)
+    }
+
+    func setAppearanceOverrides(_ overrides: NoteAppearanceOverrides, for identity: NoteAppearanceIdentity) throws {
+        if try appearanceStore.set(overrides, for: identity, in: root) {
+            NotificationCenter.default.post(name: Self.appearanceDidChange, object: identity)
+        }
+    }
+
+    private func activateAppearance(in directory: URL, migrating legacy: [String: Any]? = nil) {
+        do { try appearanceStore.activate(directory, migrating: legacy) }
+        catch { NSLog("[NoteAppearance] Could not open appearance metadata (error %ld)", (error as NSError).code) }
     }
 
     // MARK: - 附件（粘贴的图片）
@@ -114,6 +175,7 @@ final class NoteStore {
         let dest = attachmentsDir.appendingPathComponent(name)
         do {
             try data.write(to: dest, options: .atomic)
+            attachmentUploads.insert(name)
             return name
         } catch {
             NSLog("[NoteStore] 附件写入失败: \(error)")
@@ -189,8 +251,7 @@ final class NoteStore {
     func ensureNote(_ id: String) -> Bool {
         let url = url(for: id)
         if FileManager.default.fileExists(atPath: url.path) { return false }
-        writeNow(id, "# \(id)\n\n")
-        return true
+        return writeNow(id, "# \(id)\n\n", expected: .init(data: nil, version: nil))
     }
 
     /// 建一个**空**笔记文件（新建笔记用），返回是否新建。
@@ -202,14 +263,17 @@ final class NoteStore {
     func touchNote(_ id: String) -> Bool {
         let url = url(for: id)
         if FileManager.default.fileExists(atPath: url.path) { return false }
-        return writeNow(id, "")
+        return writeNow(id, "", expected: .init(data: nil, version: nil))
     }
 
     /// 追加内容到笔记末尾。用于「静默存入今日笔记」与归档。
     /// 以「未落盘的输入（如果有）优先，否则磁盘内容」为基础，避免丢字。
     @discardableResult
     func appendText(_ text: String, to id: String) -> Bool {
-        var base = dirty[id] ?? load(id)
+        let expected = dirty[id] == nil ? (try? aiSnapshot(id)) : dirty[id]?.baseline
+        guard let expected else { return false }
+        guard let existing = try? LibraryOperations.markdown(expected) else { return false }
+        var base = dirty[id]?.text ?? existing
 
         if base.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             base = "# \(id)\n\n"
@@ -217,7 +281,7 @@ final class NoteStore {
         if !base.hasSuffix("\n") { base += "\n" }
 
         let merged = base + "\n" + text
-        guard writeNow(id, merged) else { return false }
+        guard writeNow(id, merged, expected: expected) else { return false }
         dirty.removeValue(forKey: id)
         return true
     }
@@ -234,12 +298,12 @@ final class NoteStore {
 
         var errorDescription: String? {
             switch self {
-            case .invalidName: return "名称不能为空、以点开头，或包含 /、\\、..、冒号等非法字符。"
-            case .exists(let id): return "已存在名为「\(id)」的笔记，请换个名称。"
-            case .missing(let id): return "找不到「\(id)」的笔记文件。"
-            case .unsaved(let id): return "「\(id)」的最新内容尚未保存，请重试。"
-            case .busy(let id): return "「\(id)」正在处理文件操作，请稍后重试。"
-            case .directoryChanged: return "笔记存储目录已更改，请取消后重新操作。"
+            case .invalidName: return L10n.text("名称不能为空、以点开头，或包含 /、\\、..、冒号等非法字符。")
+            case .exists(let id): return L10n.text("已存在名为「\(id)」的笔记，请换个名称。")
+            case .missing(let id): return L10n.text("找不到「\(id)」的笔记文件。")
+            case .unsaved(let id): return L10n.text("「\(id)」的最新内容尚未保存，请重试。")
+            case .busy(let id): return L10n.text("「\(id)」正在处理文件操作，请稍后重试。")
+            case .directoryChanged: return L10n.text("笔记存储目录已更改，请取消后重新操作。")
             }
         }
     }
@@ -273,11 +337,14 @@ final class NoteStore {
         }
 
         Settings.shared.migrateNoteAppearance(from: oldID, to: newID)
-        let defaults = UserDefaults.standard
-        defaults.set(defaults.object(forKey: "frame.\(oldID)"), forKey: "frame.\(newID)")
-        defaults.removeObject(forKey: "frame.\(oldID)")
+        do { try appearanceStore.noteRenamed(from: oldID, to: newID, in: target.deletingLastPathComponent()) }
+        catch { NSLog("[NoteAppearance] Could not update renamed note identity (error %ld)", (error as NSError).code) }
+        framePersistence.move(from: oldID, to: newID)
         openNoteIDs = openNoteIDs.map { $0 == oldID ? newID : $0 }
         lastWritten[newID] = lastWritten.removeValue(forKey: oldID)
+        editorBaselines.removeValue(forKey: oldID)
+        if let current = try? aiSnapshot(newID) { editorBaselines[newID] = current }
+        conflictIDs.removeValue(forKey: oldID)
         let now = Date()
         selfWrites[source.path] = now
         selfWrites[target.path] = now
@@ -287,9 +354,21 @@ final class NoteStore {
 
     func moveToTrash(_ id: String) throws {
         let target = try existingNoteURL(for: id)
+        let edgeIdentity = EdgeTabs.shared.isStarted ? appearanceIdentity(for: id) : nil
         guard flushPendingWrite(for: id) else { throw FileChangeError.unsaved(id) }
-        try FileManager.default.trashItem(at: target, resultingItemURL: nil)
+        let snapshot = try aiSnapshot(id)
+        guard let bytes = snapshot.data, let library = appearanceLibraryID(create: true) else { throw FileChangeError.missing(id) }
+        let record = try LibraryOperations.shared.commit(.init(libraryID: library, kind: .trash,
+            title: "移入废纸篓 · " + id,
+            changes: [.init(target: .note(id), before: bytes, after: nil, expectedVersion: snapshot.version)],
+            attachmentReferences: DraftAttachmentReferences.inMarkdown(String(decoding: bytes, as: UTF8.self))))
+        LibraryOperations.shared.showCommitted(record)
+        // Keep the established Finder restore path as an additional recovery copy.
+        // The WAL is authoritative even if Finder Trash is unavailable for this volume.
+        LibraryOperations.shared.offerFinderTrashCopy(bytes, filename: target.lastPathComponent)
+        if let edgeIdentity { EdgeTabs.shared.noteTrashed(edgeIdentity) }
         lastWritten.removeValue(forKey: id)
+        editorBaselines.removeValue(forKey: id)
         openNoteIDs = openNoteIDs.filter { $0 != id }
         notifyChanged()
     }
@@ -306,7 +385,13 @@ final class NoteStore {
 
     func delete(_ id: String) {
         dirty.removeValue(forKey: id)
-        if (try? FileManager.default.removeItem(at: url(for: id))) != nil { notifyChanged() }
+        editorBaselines.removeValue(forKey: id)
+        conflictIDs.removeValue(forKey: id)
+        let edgeIdentity = EdgeTabs.shared.isStarted ? appearanceIdentity(for: id) : nil
+        if (try? FileManager.default.removeItem(at: url(for: id))) != nil {
+            if let edgeIdentity { EdgeTabs.shared.noteTrashed(edgeIdentity) }
+            notifyChanged()
+        }
     }
 
     func notifyChanged() {
@@ -338,6 +423,48 @@ final class NoteStore {
         let url = root.appendingPathComponent(id).appendingPathExtension("md")
         return (try? String(contentsOf: url, encoding: .utf8)) ?? ""
     }
+
+    func aiSnapshot(_ id: String) throws -> ReversibleOperation.Snapshot {
+        guard !id.isEmpty, !id.hasPrefix("."), !id.contains("/"), !id.contains("\0") else {
+            throw FileChangeError.invalidName
+        }
+        return try ReversibleOperationStore.snapshot(at: url(for: id))
+    }
+
+    func loadForEditor(_ id: String) -> String {
+        guard let baseline = try? aiSnapshot(id), let value = try? LibraryOperations.markdown(baseline) else {
+            editorBaselines.removeValue(forKey: id)
+            return ""
+        }
+        editorBaselines[id] = baseline
+        return value
+    }
+
+    func editorMatchesDisk(_ id: String) -> Bool {
+        guard let seen = editorBaselines[id], let disk = try? aiSnapshot(id) else { return false }
+        return seen == disk
+    }
+
+    func publishWithAppearance(at url: URL, staged: URL, publish: () throws -> Void) throws {
+        try appearanceStore.preservingNoteIdentity(at: url, staged: staged, publish: publish)
+    }
+
+    func reconcilePublishedNote(_ url: URL, _ displaced: URL) throws {
+        try appearanceStore.reconcilePublishedNote(at: url, displaced: displaced)
+    }
+
+    func invalidateAfterOperation(_ ids: Set<String>) {
+        for id in ids {
+            editorBaselines.removeValue(forKey: id)
+            lastWritten.removeValue(forKey: id)
+            if let value = try? aiSnapshot(id) { editorBaselines[id] = value }
+        }
+        notifyChanged()
+    }
+
+    var pendingMarkdown: [String] { dirty.values.map(\.text) }
+    func pendingMarkdown(for id: String) -> String? { dirty[id]?.text }
+    var sessionAttachmentNames: Set<String> { attachmentUploads }
 
     func url(for id: String) -> URL {
         root.appendingPathComponent(id).appendingPathExtension("md")
@@ -420,7 +547,14 @@ final class NoteStore {
     // MARK: - 写（防抖）
 
     func scheduleSave(_ id: String, markdown: String) {
-        dirty[id] = Self.toDiskForm(markdown)
+        let text = Self.toDiskForm(markdown)
+        if var pending = dirty[id] {
+            pending.text = text
+            dirty[id] = pending
+        } else {
+            let baseline = editorBaselines[id] ?? (try? aiSnapshot(id))
+            dirty[id] = PendingEdit(text: text, baseline: baseline)
+        }
         flushTimer?.invalidate()
         flushTimer = Timer.scheduledTimer(withTimeInterval: debounce, repeats: false) { [weak self] _ in
             self?.flush()
@@ -436,34 +570,68 @@ final class NoteStore {
 
     @discardableResult
     func flushPendingWrite(for id: String) -> Bool {
-        guard let text = dirty[id] else { return true }
-        guard writeNow(id, text) else { return false }
+        guard let pending = dirty[id] else { return true }
+        guard let expected = pending.baseline else {
+            reportWriteFailure(id: id, error: CocoaError(.fileReadCorruptFile))
+            return false
+        }
+        guard writeNow(id, pending.text, expected: expected) else { return false }
         dirty.removeValue(forKey: id)
+        conflictIDs.removeValue(forKey: id)
         return true
     }
 
     /// 还有多少篇没成功落盘（自检 / 诊断用）
     var pendingWriteCount: Int { dirty.count }
 
-    /// 唯一的原子写入口（临时文件 + replaceItemAt），其它写入方法都走这里
+    /// CAS validates both the observed file version and bytes against the staged edit.
     @discardableResult
-    private func writeNow(_ id: String, _ text: String) -> Bool {
+    private func writeNow(_ id: String, _ text: String, expected: ReversibleOperation.Snapshot) -> Bool {
         let dest = url(for: id)
-        let tmp = dest.deletingLastPathComponent()
-            .appendingPathComponent(".floatnotes-\(UUID().uuidString).tmp")
+        let bytes = Data(text.utf8)
         do {
-            try text.write(to: tmp, atomically: false, encoding: .utf8)
-            _ = try FileManager.default.replaceItemAt(dest, withItemAt: tmp)
+            try LibraryOperations.shared.checkWritableNote(id, in: self)
+            try ReversibleOperationStore.publish(data: bytes, to: dest, expecting: expected,
+                                                  preserveIdentity: publishWithAppearance)
             selfWrites[dest.path] = Date()
             lastWritten[id] = text
+            attachmentUploads.subtract(DraftAttachmentReferences.inMarkdown(text))
+            if let snapshot = try? aiSnapshot(id) { editorBaselines[id] = snapshot }
             notifyChanged()
             return true
         } catch {
-            try? FileManager.default.removeItem(at: tmp)
-            NSLog("[NoteStore] 写入失败 \(id): \(error)")
-            reportWriteFailure(id: id, error: error)
+            if let current = try? aiSnapshot(id), current != expected {
+                preserveConflict(id, baseline: expected.data, local: bytes, external: current.data)
+            } else {
+                NSLog("[NoteStore] write failed (%ld)", (error as NSError).code)
+                reportWriteFailure(id: id, error: error)
+            }
             return false
         }
+    }
+
+    private func preserveConflict(_ id: String, baseline: Data?, local: Data, external: Data?) {
+        guard let library = appearanceLibraryID(create: true) else {
+            reportWriteFailure(id: id, error: CocoaError(.fileLocking))
+            return
+        }
+        let old = conflictIDs[id]
+        let value = NoteWriteConflict(id: old ?? UUID(), libraryID: library, noteID: id,
+                                      before: baseline, local: local, external: external, updatedAt: Date())
+        do {
+            try LibraryOperations.shared.recovery.save(value)
+            conflictIDs[id] = value.id
+            if old == nil { onConflict?(value) }
+        } catch {
+            reportWriteFailure(id: id, error: error)
+        }
+    }
+
+    func resolveConflict(_ value: NoteWriteConflict) {
+        guard appearanceLibraryID() == value.libraryID, conflictIDs[value.noteID] == value.id,
+              dirty[value.noteID].map({ Data($0.text.utf8) }) == value.local else { return }
+        conflictIDs.removeValue(forKey: value.noteID)
+        dirty.removeValue(forKey: value.noteID)
     }
 
     /// 落盘失败时必须让人看见。
@@ -495,8 +663,8 @@ final class NoteStore {
     /// 整篇覆盖（归档时从今日笔记里摘掉条目用）
     @discardableResult
     func replaceAll(_ id: String, with content: String) -> Bool {
-        dirty.removeValue(forKey: id)
-        return writeNow(id, content)
+        guard dirty[id] == nil, let expected = try? aiSnapshot(id) else { return false }
+        return writeNow(id, content, expected: expected)
     }
 
     // MARK: - 新建
@@ -537,13 +705,9 @@ final class NoteStore {
 
     // MARK: - 窗口位置记忆
 
-    func saveFrame(_ rect: NSRect, for id: String) {
-        UserDefaults.standard.set(NSStringFromRect(rect), forKey: "frame.\(id)")
-    }
-
-    func loadFrame(for id: String) -> NSRect? {
-        guard let s = UserDefaults.standard.string(forKey: "frame.\(id)") else { return nil }
-        let r = NSRectFromString(s)
-        return r.width > 100 && r.height > 60 ? r : nil
-    }
+    func beginFrameInteraction() { framePersistence.beginInteraction() }
+    func endFrameInteraction() { framePersistence.endInteraction() }
+    func saveFrame(_ rect: NSRect, for id: String) { framePersistence.save(rect, for: id) }
+    func loadFrame(for id: String) -> NSRect? { framePersistence.load(for: id) }
+    func flushFrameSaves() { framePersistence.flush() }
 }

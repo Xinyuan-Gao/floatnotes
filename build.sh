@@ -3,7 +3,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-APP="$ROOT/dist/悬浮笔记.app"
+APP="$ROOT/dist/悬页.app"
 CONFIG="${1:-release}"
 
 echo "▸ [1/4] 构建编辑器（Vite 单文件）"
@@ -29,6 +29,9 @@ cp "$ROOT/Info.plist" "$APP/Contents/Info.plist"
 cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 cp "$ROOT/Resources/FloatingBall.png" "$APP/Contents/Resources/FloatingBall.png"
 cp "$ROOT/editor-src/dist/index.html" "$APP/Contents/Resources/editor/index.html"
+for localization in "$ROOT/Resources/"*.lproj; do
+  cp -R "$localization" "$APP/Contents/Resources/"
+done
 
 # 笔记背景图 + 设置面板用的缩略图
 mkdir -p "$APP/Contents/Resources/backgrounds" "$APP/Contents/Resources/background-thumbs"

@@ -161,14 +161,14 @@ final class PinnedImageToolbar: NSView {
     var onCopy: (() -> Void)?
     var onOverflow: ((NSButton) -> Void)?
 
-    private let strip = PinnedImageCapsule(label: "钉图标注工具栏", identifier: "PinnedImageTools")
-    private let properties = PinnedImageCapsule(label: "钉图标注属性栏", identifier: "PinnedImageOptions")
+    private let strip = PinnedImageCapsule(label: L10n.text("钉图标注工具栏"), identifier: "PinnedImageTools")
+    private let properties = PinnedImageCapsule(label: L10n.text("钉图标注属性栏"), identifier: "PinnedImageOptions")
     private var aiEnabled = false
     private var tool: Tool?
     private var options: Options?
 
     private lazy var toolButtons = Tool.allCases.map { kind in
-        let label = kind == .rectangle ? "图形" : kind.title
+        let label = kind == .rectangle ? L10n.text("图形") : kind.title
         let button = button(kind.symbol, label, "PinnedImageTool\(kind.rawValue)",
                             in: strip, action: #selector(selectTool(_:)))
         if kind == .text {
@@ -180,29 +180,29 @@ final class PinnedImageToolbar: NSView {
         button.setButtonType(.toggle)
         return button
     }
-    private lazy var undo = button("arrow.uturn.backward", "撤销标注（⌘Z）", "PinnedImageUndo",
+    private lazy var undo = button("arrow.uturn.backward", L10n.text("撤销标注（⌘Z）"), "PinnedImageUndo",
                                    in: strip, action: #selector(runUndo))
-    private lazy var ocr = button("text.viewfinder", "OCR 识字（⌘T）", "PinnedImageOCR",
+    private lazy var ocr = button("text.viewfinder", L10n.text("OCR 识字（⌘T）"), "PinnedImageOCR",
                                   in: strip, action: #selector(runOCR))
-    private lazy var ai = button("sparkles", "问 AI", "PinnedImageAI",
+    private lazy var ai = button("sparkles", L10n.text("问 AI"), "PinnedImageAI",
                                  in: strip, action: #selector(runAI))
-    private lazy var insert = button("plus.rectangle.on.rectangle", "存进笔记", "PinnedImageInsert",
+    private lazy var insert = button("plus.rectangle.on.rectangle", L10n.text("存进笔记"), "PinnedImageInsert",
                                      in: strip, action: #selector(runInsert))
-    private lazy var copy = button("doc.on.doc", "复制图片（⌘C）", "PinnedImageCopy",
+    private lazy var copy = button("doc.on.doc", L10n.text("复制图片（⌘C）"), "PinnedImageCopy",
                                    in: strip, action: #selector(runCopy))
-    private lazy var overflow = button("ellipsis", "钉图工具", "PinnedImageMore",
+    private lazy var overflow = button("ellipsis", L10n.text("钉图工具"), "PinnedImageMore",
                                        in: strip, action: #selector(showOverflow(_:)))
-    private lazy var optionsOverflow = button("slider.horizontal.3", "标注属性", "PinnedImageOptionsMore",
+    private lazy var optionsOverflow = button("slider.horizontal.3", L10n.text("标注属性"), "PinnedImageOptionsMore",
                                               in: strip, action: #selector(showOptions(_:)))
     private lazy var style: PinnedImageToolbarButton = {
-        let control = button("chevron.down", "标注样式", "PinnedImageStyle", in: properties,
+        let control = button("chevron.down", L10n.text("标注样式"), "PinnedImageStyle", in: properties,
                              action: #selector(showStyles(_:)))
         control.image = control.image?.withSymbolConfiguration(.init(pointSize: 8, weight: .medium))
         control.imagePosition = .imageTrailing
         return control
     }()
     private lazy var weights = (0..<4).map { index in
-        let button = button(nil, "标注粗细", "PinnedImageWeight\(index)",
+        let button = button(nil, L10n.text("标注粗细"), "PinnedImageWeight\(index)",
                             in: properties, action: #selector(selectWeight(_:)))
         button.drawsCenteredTitle = true
         button.tag = index
@@ -210,7 +210,7 @@ final class PinnedImageToolbar: NSView {
         return button
     }
     private lazy var inks = Ink.allCases.map { ink in
-        let button = button(nil, "颜色 · \(ink.title)", "PinnedImageInk\(ink.rawValue)", in: properties,
+        let button = button(nil, L10n.text("颜色 · \(ink.title)"), "PinnedImageInk\(ink.rawValue)", in: properties,
                             action: #selector(selectInk(_:)), swatch: ink.color)
         button.tag = ink.rawValue
         button.setButtonType(.toggle)
@@ -222,16 +222,16 @@ final class PinnedImageToolbar: NSView {
     private var propertyButtons: [PinnedImageToolbarButton] { [style] + weights + inks }
     private var weightTitles: [String] {
         switch tool {
-        case .mosaic: ["小", "中", "大"]
-        case .text: ["小", "中", "大", "特大"]
-        default: ["细", "中", "粗"]
+        case .mosaic: [L10n.text("小"), L10n.text("中"), L10n.text("大")]
+        case .text: [L10n.text("小"), L10n.text("中"), L10n.text("大"), L10n.text("特大")]
+        default: [L10n.text("细"), L10n.text("中"), L10n.text("粗")]
         }
     }
     private var weightLabel: String {
         switch tool {
-        case .mosaic: "马赛克强度"
-        case .text: "文字大小"
-        default: "粗细"
+        case .mosaic: L10n.text("马赛克强度")
+        case .text: L10n.text("文字大小")
+        default: L10n.text("粗细")
         }
     }
 
@@ -292,7 +292,7 @@ final class PinnedImageToolbar: NSView {
         if let options {
             let label = options.style.title
             style.title = label
-            style.toolTip = "标注样式 · \(label)"
+            style.toolTip = L10n.text("标注样式 · \(label)")
             style.setAccessibilityValue(label)
             for (index, title) in weightTitles.enumerated() {
                 let button = weights[index]
@@ -340,10 +340,10 @@ final class PinnedImageToolbar: NSView {
         let showOCRTitle = availableWithoutAITitle >= mainIconWidth + (ocrFullWidth - iconWidth) + (insertTitleWidth - iconWidth)
         let showCopy = availableWithoutAITitle >= mainIconWidth + (ocrFullWidth - iconWidth) + (insertTitleWidth - iconWidth)
             + (copyTitleWidth - iconWidth)
-        caption(ocr, showOCRTitle ? "OCR 识字" : (showOCR ? "OCR" : ""))
-        caption(ai, showAI ? "问 AI" : "")
-        caption(insert, showInsert ? "存进笔记" : "")
-        caption(copy, showCopy ? "复制" : "")
+        caption(ocr, showOCRTitle ? L10n.text("OCR 识字") : (showOCR ? "OCR" : ""))
+        caption(ai, showAI ? L10n.text("问 AI") : "")
+        caption(insert, showInsert ? L10n.text("存进笔记") : "")
+        caption(copy, showCopy ? L10n.text("复制") : "")
 
         let first = toolButtons.map { ($0, iconWidth) as Slot }
         let undoGroup: [Slot] = [(stripDividers[0], dividerWidth), (undo, iconWidth)]
@@ -361,8 +361,8 @@ final class PinnedImageToolbar: NSView {
         } else if width(of: stacked) <= available && height(of: stacked) + 28 <= bounds.height {
             caption(ocr, "OCR")
             caption(ai, "")
-            caption(insert, "存进笔记")
-            caption(copy, "复制")
+            caption(insert, L10n.text("存进笔记"))
+            caption(copy, L10n.text("复制"))
             mainRows = stacked
         } else {
             mainRows = [[(overflow, 28)]]
@@ -409,11 +409,11 @@ final class PinnedImageToolbar: NSView {
         let full = current.title
         let compact: String
         switch current {
-        case .solidArrow: compact = "实心箭头"
-        case .lineArrow: compact = "折线箭头"
-        case .highlighter: compact = "荧光笔"
-        case .pen: compact = "自由画笔"
-        case .labelText: compact = "标签"
+        case .solidArrow: compact = L10n.text("实心箭头")
+        case .lineArrow: compact = L10n.text("折线箭头")
+        case .highlighter: compact = L10n.text("荧光笔")
+        case .pen: compact = L10n.text("自由画笔")
+        case .labelText: compact = L10n.text("标签")
         default: compact = full
         }
         let caption = width(full) <= available ? full : compact
@@ -456,7 +456,7 @@ final class PinnedImageToolbar: NSView {
     }
 
     private func buildStyleMenu() -> NSMenu {
-        let menu = NSMenu(title: "样式")
+        let menu = NSMenu(title: L10n.text("样式"))
         for (index, choice) in (tool?.styles ?? []).enumerated() {
             addItem(choice.title, to: menu, action: #selector(selectStyle(_:)), tag: index,
                     selected: choice == options?.style)
@@ -510,7 +510,7 @@ final class PinnedImageToolbar: NSView {
         if tool != .mosaic {
             menu.addItem(.separator())
             for ink in Ink.allCases {
-                addItem("颜色 · \(ink.title)", to: menu, action: #selector(selectInk(_:)), tag: ink.rawValue,
+                addItem(L10n.text("颜色 · \(ink.title)"), to: menu, action: #selector(selectInk(_:)), tag: ink.rawValue,
                         selected: ink == options?.ink)
             }
         }

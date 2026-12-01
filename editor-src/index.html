@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-Hans">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>悬浮笔记编辑器</title>
+    <title>悬页编辑器</title>
     <style>
       :root {
         color-scheme: light dark;
@@ -50,6 +50,57 @@
       body.fn-has-bg .bn-block-outer {
         background-color: transparent !important;
       }
+
+      /* Only this paper layer fades. The editor, scrollbar, and toolbars remain full alpha. */
+      body.fn-resolved-paper { --fn-paper-wash: transparent; }
+      body.fn-resolved-paper.fn-has-bg { --fn-paper-wash: rgba(255, 255, 255, 0.25); }
+      body.fn-resolved-paper.fn-bg-dark { --fn-paper-wash: rgba(0, 0, 0, 0.30); }
+      body.fn-resolved-paper[data-paper-theme]::before {
+        content: "";
+        position: fixed;
+        inset: 0;
+        background: linear-gradient(var(--fn-paper-wash), var(--fn-paper-wash)),
+                    var(--fn-paper-texture) center / cover no-repeat, var(--fn-paper-color);
+        opacity: var(--fn-paper-opacity);
+        pointer-events: none;
+        z-index: 0;
+      }
+      body.fn-resolved-paper #root { position: relative; z-index: 1; }
+      body.fn-resolved-paper :is(.bn-container, .bn-editor, .bn-block-outer) {
+        background-color: transparent !important;
+      }
+      body.fn-paper-translucent :is(.bn-inline-content, pre) {
+        text-shadow: 0 0 1px var(--fn-paper-color),
+                     -0.7px 0 var(--fn-paper-color), 0.7px 0 var(--fn-paper-color),
+                     0 -0.7px var(--fn-paper-color), 0 0.7px var(--fn-paper-color);
+      }
+      body.fn-paper-translucent ::-webkit-scrollbar-track { background: var(--fn-paper-color); }
+      body.fn-paper-translucent ::-webkit-scrollbar-thumb { background: #5d6878; }
+      body.fn-paper-translucent[data-paper-theme="dark"] ::-webkit-scrollbar-thumb { background: #a7b1c2; }
+
+      .fn-inline-calculation {
+        display: inline-block;
+        margin-inline-start: .55em;
+        padding: .06em .48em;
+        border: 1px solid transparent;
+        border-radius: .4em;
+        background: #ebe8e0;
+        color: #61584c;
+        font: 500 .77em/1.35 -apple-system, BlinkMacSystemFont, sans-serif;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+        cursor: pointer;
+        user-select: none;
+      }
+      [data-mantine-color-scheme="dark"] .fn-inline-calculation,
+      body[data-paper-theme="dark"] .fn-inline-calculation {
+        background: #3a3834;
+        color: #e0d6c5;
+      }
+      .fn-inline-calculation:hover { border-color: currentColor; }
+      .fn-inline-calculation:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+      .fn-inline-calc-composing .fn-inline-calculation,
+      .ProseMirror[contenteditable="false"] .fn-inline-calculation { display: none; }
 
       /* 收紧内边距，更适合小窗；同时由它承担滚动 */
       .bn-container {
@@ -191,6 +242,14 @@
         --fn-format-active-fill: rgba(76, 139, 245, 0.24);
         --fn-format-active-text: #8bb8ff;
         color-scheme: dark;
+      }
+
+      body:is(.fn-paper-translucent, .fn-paper-reduced-transparency) :is(.fn-toolbar, .fn-dock, .fn-format-popover) {
+        --fn-format-surface: #ffffff;
+        --fn-format-filter: none;
+      }
+      body:is(.fn-paper-translucent, .fn-paper-reduced-transparency) :is(.fn-toolbar, .fn-dock, .fn-format-popover).dark {
+        --fn-format-surface: #22262e;
       }
 
       .fn-toolbar {
@@ -399,6 +458,7 @@
       }
 
       .fn-format-typography { width: 240px; padding: 7px; }
+      html[lang="en"] .fn-format-typography { width: 290px; }
       .fn-format-size-row { padding: 0 3px 4px 6px; }
       .fn-format-stepper {
         display: flex;
@@ -422,6 +482,9 @@
       .fn-format-typography .fn-format-options {
         grid-template-columns: repeat(3, minmax(0, 1fr));
         gap: 2px;
+      }
+      html[lang="en"] .fn-format-typography .fn-format-options {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
       }
       .fn-format-popover-footer {
         display: grid;
@@ -500,9 +563,11 @@
       }
       .fn-style-actions { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
       .fn-style-actions .fn-format-option {
-        height: 25px;
-        padding-inline: 4px;
+        height: auto;
+        min-height: 25px;
+        padding: 3px 4px;
         font-size: 11px;
+        white-space: normal;
       }
       .fn-style-actions .fn-format-option:nth-child(2) { color: var(--fn-format-active-text); }
       .fn-style-actions .fn-format-option:nth-child(3) {

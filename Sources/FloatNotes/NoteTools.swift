@@ -2,86 +2,129 @@ import AppKit
 
 // MARK: - 附件垃圾回收
 
-/// 笔记里删掉的图片，附件文件会变成孤儿。这里扫描所有笔记，
-/// 把没有被引用的附件清理掉。
+/// Scanning, review and moving an attachment are separate operations. A second
+/// scan intersects the reviewed fingerprints with the current unreferenced set.
+@MainActor
 enum AttachmentGC {
-
     struct Result {
-        var scannedNotes: Int
-        var totalAttachments: Int
-        var removed: Int
-        var removedBytes: Int64
-        var removedNames: [String]
+        var scannedNotes = 0
+        var totalAttachments = 0
+        var removed = 0
+        var removedBytes: Int64 = 0
+        var removedNames: [String] = []
+        var blockedReason: String?
+        fileprivate var versions: [String: ReversibleOperation.FileVersion] = [:]
     }
 
-    /// dryRun = true 时只统计不删除
-    static func collect(dryRun: Bool = false) -> Result {
-        let store = NoteStore.shared
-        let fm = FileManager.default
+    struct MarkdownProtection {
+        let persisted: Set<String>
+        let uncommitted: Set<String>
+        let count: Int
+    }
 
-        // 1. 收集所有被引用的附件名
-        var referenced = Set<String>()
-        let notes = store.allNotes()
-        for note in notes {
-            for name in referencedAttachments(in: note.content) {
-                referenced.insert(name)
+    static func markdownProtection(in notes: NoteStore) throws -> MarkdownProtection {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
+        var enumerationError: Error?
+        guard let files = FileManager.default.enumerator(at: notes.root, includingPropertiesForKeys: Array(keys),
+                options: [.skipsHiddenFiles, .skipsPackageDescendants], errorHandler: { _, error in
+                    enumerationError = error
+                    return false
+                }) else { throw CocoaError(.fileReadNoPermission) }
+        var disk: Set<String> = []
+        var count = 0
+        for case let url as URL in files {
+            let attributes = try url.resourceValues(forKeys: keys)
+            if attributes.isSymbolicLink == true {
+                files.skipDescendants()
+                if url.pathExtension.lowercased() == "md" { throw CocoaError(.fileReadUnsupportedScheme) }
+                continue
             }
-        }
-
-        // 2. 列出附件目录
-        let files = (try? fm.contentsOfDirectory(
-            at: store.attachmentsDir,
-            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        )) ?? []
-
-        var result = Result(scannedNotes: notes.count,
-                            totalAttachments: files.count,
-                            removed: 0, removedBytes: 0, removedNames: [])
-
-        for file in files {
-            let name = file.lastPathComponent
-            guard !referenced.contains(name) else { continue }
-
-            let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-            if !dryRun {
-                try? fm.removeItem(at: file)
+            if attributes.isDirectory == true && url == notes.attachmentsDir {
+                files.skipDescendants()
+                continue
             }
-            result.removed += 1
-            result.removedBytes += Int64(size)
-            result.removedNames.append(name)
+            guard attributes.isRegularFile == true && url.pathExtension.lowercased() == "md" else { continue }
+            let snapshot = try ReversibleOperationStore.snapshot(at: url)
+            guard snapshot.data != nil else { throw CocoaError(.fileReadNoSuchFile) }
+            let text = try LibraryOperations.markdown(snapshot)
+            disk.formUnion(DraftAttachmentReferences.inMarkdown(text))
+            count += 1
         }
+        if let enumerationError { throw enumerationError }
+        let pending = notes.pendingMarkdown.reduce(into: Set<String>()) { refs, text in
+            refs.formUnion(DraftAttachmentReferences.inMarkdown(text))
+        }
+        return MarkdownProtection(persisted: disk, uncommitted: pending, count: count)
+    }
 
+    /// Even a dry run must recover the journal before deciding what is unreferenced.
+    static func collect(dryRun: Bool = true) -> Result {
+        let operations = LibraryOperations.shared
+        let notes = NoteStore.shared
+        do {
+            let scope = try operations.ready()
+            try scope.recover()
+            try DailyNoteTriage.recoverLegacyArchive()
+            let library = scope.libraryID
+            let markdown = try markdownProtection(in: notes)
+            let drafts = try operations.drafts.protectedReferences(libraryID: library)
+            let recoveries = try operations.recovery.protectedReferences(library: library)
+            let journal = try scope.protectedAttachmentNames()
+            let session = notes.sessionAttachmentNames
+                .union(DraftInboxWindow.shared.unsavedAttachments(libraryID: library))
+                .union(AIPopupPanel.protectedAttachmentMarkdown.flatMap { DraftAttachmentReferences.inMarkdown($0) })
+                .union(TriageWindowController.shared.protectedAttachmentMarkdown.flatMap { DraftAttachmentReferences.inMarkdown($0) })
+            let inputs = [markdown.persisted, markdown.uncommitted, drafts, recoveries, journal, session]
+            let referenced = Set(inputs.flatMap { $0 }.map(canonicalName))
+            let files = try FileManager.default.contentsOfDirectory(at: notes.attachmentsDir,
+                            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
+                            options: [.skipsHiddenFiles])
+            var result = Result(scannedNotes: markdown.count, totalAttachments: files.count)
+            for file in files {
+                let name = file.lastPathComponent
+                guard !referenced.contains(canonicalName(name)),
+                      DraftAttachmentReferences.validFilename(name),
+                      let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+                      info.isRegularFile == true, info.isSymbolicLink != true,
+                      let version = try ReversibleOperationStore.snapshot(at: file).version else { continue }
+                result.removed += 1
+                result.removedBytes += Int64(info.fileSize ?? 0)
+                result.removedNames.append(name)
+                result.versions[name] = version
+            }
+            return dryRun ? result : trashReviewed(result, expectedLibraryID: library)
+        } catch { return Result(blockedReason: error.localizedDescription) }
+    }
+
+    static func trashReviewed(_ reviewed: Result, expectedLibraryID: UUID) -> Result {
+        let notes = NoteStore.shared
+        guard notes.appearanceLibraryID() == expectedLibraryID else {
+            return Result(blockedReason: LibraryOperations.Failure.libraryChanged.localizedDescription)
+        }
+        let current = collect()
+        if current.blockedReason != nil { return current }
+        var result = Result(scannedNotes: current.scannedNotes, totalAttachments: current.totalAttachments)
+        for name in current.removedNames {
+            guard let version = current.versions[name], reviewed.versions[name] == version else { continue }
+            let file = notes.attachmentsDir.appendingPathComponent(name)
+            do {
+                let final = try ReversibleOperationStore.snapshot(at: file)
+                guard final.version == version else { continue }
+                try FileManager.default.trashItem(at: file, resultingItemURL: nil)
+                result.removed += 1
+                result.removedBytes += Int64(final.data?.count ?? 0)
+                result.removedNames.append(name)
+            } catch { result.blockedReason = error.localizedDescription }
+        }
         return result
     }
 
-    /// 从 Markdown 里找出所有附件引用。
-    /// 编辑器写出来的是 `![](floatnotes://media/xxx.png)`，
-    /// 但用户也可能手写成相对路径 `attachments/xxx.png`，两种都认。
-    static func referencedAttachments(in markdown: String) -> [String] {
-        var names: [String] = []
-        let patterns = [
-            "floatnotes://media/",
-            "attachments/"
-        ]
-        let allowed = CharacterSet(charactersIn:
-            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
+    private static func canonicalName(_ value: String) -> String {
+        value.precomposedStringWithCanonicalMapping.lowercased()
+    }
 
-        for pattern in patterns {
-            var searchRange = markdown.startIndex..<markdown.endIndex
-            while let r = markdown.range(of: pattern, range: searchRange) {
-                var i = r.upperBound
-                var name = ""
-                while i < markdown.endIndex, let scalar = markdown[i].unicodeScalars.first,
-                      allowed.contains(scalar) {
-                    name.unicodeScalars.append(scalar)
-                    i = markdown.index(after: i)
-                }
-                if !name.isEmpty { names.append(name) }
-                searchRange = i..<markdown.endIndex
-            }
-        }
-        return names
+    nonisolated static func referencedAttachments(in markdown: String) -> [String] {
+        Array(DraftAttachmentReferences.inMarkdown(markdown))
     }
 }
 
@@ -160,7 +203,7 @@ enum NoteExporter {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "\(suggestedName).\(type)"
         panel.canCreateDirectories = true
-        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        guard panel.runMeetingSensitiveModal() == .OK, let url = panel.url else { return nil }
         do {
             try data.write(to: url, options: .atomic)
             return url

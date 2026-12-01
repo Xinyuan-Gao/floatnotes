@@ -13,35 +13,35 @@ struct FontOption {
 enum FontCatalog {
 
     static let all: [FontOption] = [
-        FontOption(key: "system", label: "系统默认",
+        FontOption(key: "system", label: L10n.text("系统默认"),
                    css: "-apple-system, BlinkMacSystemFont, \"PingFang SC\", sans-serif",
                    previewFont: nil),
 
-        FontOption(key: "pingfang", label: "苹方 · 黑体",
+        FontOption(key: "pingfang", label: L10n.text("苹方 · 黑体"),
                    css: "\"PingFang SC\", \"Hiragino Sans GB\", sans-serif",
                    previewFont: "PingFang SC"),
 
-        FontOption(key: "heiti", label: "黑体",
+        FontOption(key: "heiti", label: L10n.text("黑体"),
                    css: "\"Heiti SC\", \"PingFang SC\", sans-serif",
                    previewFont: "Heiti SC"),
 
-        FontOption(key: "songti", label: "宋体",
+        FontOption(key: "songti", label: L10n.text("宋体"),
                    css: "\"Songti SC\", \"STSong\", serif",
                    previewFont: "Songti SC"),
 
-        FontOption(key: "kaiti", label: "楷体",
+        FontOption(key: "kaiti", label: L10n.text("楷体"),
                    css: "\"Kaiti SC\", \"STKaiti\", serif",
                    previewFont: "Kaiti SC"),
 
-        FontOption(key: "yuanti", label: "圆体",
+        FontOption(key: "yuanti", label: L10n.text("圆体"),
                    css: "\"Yuanti SC\", \"PingFang SC\", sans-serif",
                    previewFont: "Yuanti SC"),
 
-        FontOption(key: "hiragino", label: "冬青黑体",
+        FontOption(key: "hiragino", label: L10n.text("冬青黑体"),
                    css: "\"Hiragino Sans GB\", \"PingFang SC\", sans-serif",
                    previewFont: "Hiragino Sans GB"),
 
-        FontOption(key: "mono", label: "等宽",
+        FontOption(key: "mono", label: L10n.text("等宽"),
                    css: "Menlo, \"PingFang SC\", monospace",
                    previewFont: "Menlo"),
     ]

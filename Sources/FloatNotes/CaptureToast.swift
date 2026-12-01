@@ -15,6 +15,7 @@ final class CaptureToast {
 
     func show(_ text: String, accent: NSColor = .systemGreen,
               onClick: (() -> Void)? = nil) {
+        guard MeetingPrivacyShield.allowsSensitivePresentation else { return }
         dismissWork?.cancel()
         presentationID += 1
 
@@ -61,8 +62,19 @@ final class CaptureToast {
         }
     }
 
+    func hideImmediatelyForMeetingPrivacy() {
+        presentationID += 1
+        dismissWork?.cancel()
+        dismissWork = nil
+        panel?.animationBehavior = .none
+        panel?.orderOut(nil)
+        panel?.contentView = nil
+        panel = nil
+        view = nil
+    }
+
     private func makePanel() -> NSPanel {
-        let p = NSPanel(
+        let p = MeetingSensitivePanel(
             contentRect: NSRect(x: 0, y: 0, width: 220, height: 44),
             styleMask: [.nonactivatingPanel, .borderless],
             backing: .buffered, defer: false
@@ -76,7 +88,7 @@ final class CaptureToast {
         p.hasShadow = true
         p.isReleasedWhenClosed = false
         p.ignoresMouseEvents = false
-        p.title = "悬浮笔记提示"
+        p.title = "悬页提示"
         p.sharingType = Settings.shared.windowSharingType
 
         let v = ToastView(frame: p.contentView?.bounds ?? .zero)

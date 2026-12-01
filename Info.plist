@@ -3,9 +3,17 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>悬浮笔记</string>
+    <string>悬页</string>
     <key>CFBundleDisplayName</key>
-    <string>悬浮笔记</string>
+    <string>悬页</string>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh-Hans</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>zh-Hans</string>
+        <string>zh-Hant</string>
+        <string>en</string>
+    </array>
     <key>CFBundleExecutable</key>
     <string>FloatNotes</string>
     <key>CFBundleIconFile</key>

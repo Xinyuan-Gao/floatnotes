@@ -73,10 +73,10 @@ struct AIMarkdownView: View {
     private func listLabel(_ marker: AIMarkdownDocument.Marker) -> some View {
         switch marker {
         case .bullet:
-            Text("•").accessibilityHidden(true)
+            Text(verbatim: "•").accessibilityHidden(true)
                 .font(.system(size: fontSize)).foregroundStyle(.secondary).frame(width: 14)
         case .number(let number):
-            Text("\(number).")
+            Text(verbatim: "\(number).")
                 .font(.system(size: fontSize).monospacedDigit()).foregroundStyle(.secondary)
                 .fixedSize(horizontal: true, vertical: false)
                 .frame(minWidth: 18, alignment: .trailing)
@@ -85,7 +85,7 @@ struct AIMarkdownView: View {
                 .font(.system(size: fontSize - 1))
                 .foregroundStyle(done ? Color.accentColor : .secondary)
                 .frame(width: 14)
-                .accessibilityLabel(done ? "已完成" : "待完成")
+                .accessibilityLabel(done ? L10n.text("已完成") : L10n.text("待完成"))
         }
     }
 }

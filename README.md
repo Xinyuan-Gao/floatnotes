@@ -1,4 +1,4 @@
-# 悬浮笔记 FloatNotes
+# 悬页 (XuanPage)
 
 > 一个永远浮在所有窗口之上的 macOS 笔记应用。读到什么就选中按一下，笔记自己攒起来，读完了再一起整理。
 
@@ -44,8 +44,8 @@ markdown 导出也会把颜色悄悄丢掉（实测设完 `textColor` 再导出�
 正常文字，<span style="color:#e03131;background-color:#ffec99">重点</span>，继续正常文字
 ```
 
-GitHub、Obsidian、VS Code 的 markdown 预览都认这个写法，读到 `~/Documents/悬浮笔记/`
-里的 `.md` 拿别处打开也不会掉色。载入时再按同样的规则换回编辑器里的颜色。
+GitHub、Obsidian、VS Code 的 markdown 预览都认这个写法，笔记目录里的 `.md`
+拿到别处打开也不会掉色。载入时再按同样的规则换回编辑器里的颜色。
 
 代码块语言走的是 markdown 原生的围栏写法（```` ```json ````），本来就能往返，
 不需要额外处理。
@@ -95,12 +95,12 @@ GitHub、Obsidian、VS Code 的 markdown 预览都认这个写法，读到 `~/Do
 git clone https://github.com/Xinyuan-Gao/floatnotes.git
 cd floatnotes
 ./build.sh
-cp -R "dist/悬浮笔记.app" /Applications/
+cp -R "dist/悬页.app" /Applications/
 ```
 
-首次使用划词捕获时，系统会请求「辅助功能」权限。按提示在「系统偏好设置 › 隐私与安全性 › 辅助功能」里勾选「悬浮笔记」即可。
+从悬浮笔记升级时，退出旧应用并从「应用程序」移走旧应用副本。已有的 `~/Documents/悬浮笔记/` 或自定义目录会继续使用，新安装默认保存到 `~/Documents/悬页/`。
 
-> 应用是 ad-hoc 签名的，没做公证。如果 Gatekeeper 拦截，执行 `xattr -dr com.apple.quarantine /Applications/悬浮笔记.app`。
+首次使用划词捕获时，按提示在「系统设置 › 隐私与安全性 › 辅助功能」里勾选「悬页」。
 
 ## 快捷键
 
@@ -176,10 +176,10 @@ floatnotes/
 
 # 全链路自检（无需人工，跑完自动退出，exit 0 = 全部通过）
 # 注意：跑之前先退出正在运行的实例，两个实例共用文档目录会互相干扰
-"./dist/悬浮笔记.app/Contents/MacOS/FloatNotes" --selftest
+"./dist/悬页.app/Contents/MacOS/FloatNotes" --selftest
 
 # 打印编辑器命中测试结果（用于确定「空白处」范围）
-"./dist/悬浮笔记.app/Contents/MacOS/FloatNotes" --dom-probe
+"./dist/悬页.app/Contents/MacOS/FloatNotes" --dom-probe
 
 # 重新生成图标
 ./tools/make-icon.sh
@@ -216,7 +216,7 @@ identifier "com.xy.floatnotes" and certificate root = H"<证书哈希>"
 - **未授权** → 点它，按提示走一遍
 - **已授权但还是不出框选** → 多半是授权的对象和当前运行的二进制对不上，跑一次 `./tools/setup-signing.sh` 再用 `tccutil reset ScreenCapture com.xy.floatnotes` 清掉旧记录重新授权
 
-> 另有一个排查上的坑：**从终端直接执行 `.app` 里的二进制会继承终端的权限身份**，`CGPreflightScreenCaptureAccess()` 会返回 `true`，让人误以为权限没问题。要确认真实状态，用 `open -n "/Applications/悬浮笔记.app" --args --perm-check /tmp/p.txt`，那个才是 App 自己的判定。
+> 另有一个排查上的坑：**从终端直接执行 `.app` 里的二进制会继承终端的权限身份**，`CGPreflightScreenCaptureAccess()` 会返回 `true`，让人误以为权限没问题。要确认真实状态，用 `open -n "/Applications/悬页.app" --args --perm-check /tmp/p.txt`，那个才是 App 自己的判定。
 
 ## 实测数据
 
@@ -259,7 +259,7 @@ identifier "com.xy.floatnotes" and certificate root = H"<证书哈希>"
 <a name="english"></a>
 ## English
 
-An always-on-top note-taking app for macOS. Select text in any app, hit `⌥⌘E`, and the excerpt is silently appended to today's note with its source title and URL — no window popping up to interrupt your reading. Hit `⌥⌘G` to triage what you've collected and file entries into topic notes.
+XuanPage is an always-on-top note-taking app for macOS. Select text in any app, hit `⌥⌘E`, and the excerpt is silently appended to today's note with its source title and URL — no window popping up to interrupt your reading. Hit `⌥⌘G` to triage what you've collected and file entries into topic notes.
 
 Notes are plain `.md` files on disk. The window floats above everything including other apps' fullscreen Spaces, and clicking it doesn't steal focus from what you're reading.
 

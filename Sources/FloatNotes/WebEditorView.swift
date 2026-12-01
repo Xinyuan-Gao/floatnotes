@@ -7,6 +7,7 @@ import WebKit
 /// JS → Swift :
 ///   { type: "ready" }
 ///   { type: "change", markdown }
+///   { type: "blankDragSnapshot", epoch, width, height, scale, rects } / { type: "blankDragInvalidated", epoch }
 ///   { type: "textStyleChange", slot, style } / { type: "textStyleChange", slot, reset: true }
 ///   { type: "textStyleChange", promote: true }
 ///   { type: "upload", id, name, mime, data }   粘贴图片，data 为 base64
@@ -51,13 +52,24 @@ final class WebEditorView: NSView {
     var onAISelectionRequest: ((AISelection) -> Void)?
 
     private var isReady = false
+    var hasLoadedDocumentForPresentation: Bool { isReady }
     private var formatBarVisible = false
     private var formatMenuOpen = false
     private var pendingLoad: String?
-    private var closeSnapshot: (id: String, completions: [(Bool, String?) -> Void])?
+    private var closeSnapshot: (id: String, suspendChangeBridge: Bool, completions: [(Bool, String?) -> Void])?
     private var acceptsChanges = true
     private var aiEnabled = false
     private var aiEditorReplies: [String: ([String: Any]?) -> Void] = [:]
+    private var desiredNoteAppearance: ResolvedNoteAppearance?
+    private var appliedNoteAppearance: ResolvedNoteAppearance?
+    private struct BlankDragSnapshot {
+        let size: NSSize
+        let scale: CGFloat
+        let rects: [NSRect]
+    }
+    private var blankDragEpoch = 0
+    private var blankDragSnapshot: BlankDragSnapshot?
+    private var blankDragSuspendedForResize = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -72,6 +84,9 @@ final class WebEditorView: NSView {
     private func setup() {
         let cfg = WKWebViewConfiguration()
         let ucc = WKUserContentController()
+        let language = Self.jsString(L10n.languageTag)
+        ucc.addUserScript(WKUserScript(source: "window.__floatNotesLanguage = \(language);",
+                                       injectionTime: .atDocumentStart, forMainFrameOnly: true))
         ucc.add(self, name: "floatnotes")
         cfg.userContentController = ucc
         cfg.defaultWebpagePreferences.allowsContentJavaScript = true
@@ -94,6 +109,13 @@ final class WebEditorView: NSView {
         webView.autoresizingMask = [.width, .height]
         webView.allowsBackForwardNavigationGestures = false
         webView.allowsMagnification = false
+        webView.navigationDelegate = self
+        webView.underPageBackgroundColor = .clear
+        // WebKit's public under-page color covers scroll areas. Suppress the separate built-in
+        // page fill when available so the editor can composite its paper without fading text.
+        if webView.responds(to: NSSelectorFromString("_setDrawsBackground:")) {
+            webView.setValue(false, forKey: "drawsBackground")
+        }
         addSubview(webView)
 
         loadEditor()
@@ -136,27 +158,113 @@ final class WebEditorView: NSView {
         webView.load(URLRequest(url: url))
     }
 
+    // MARK: - 空白拖动命中缓存
+
+    /// Receives a point in WKWebView coordinates, as returned by `webView.convert(_:from:)`.
+    /// Mouse tracking only reads this cache. A missing or stale snapshot leaves the click to WebKit.
+    func canBeginBlankDrag(at point: NSPoint) -> Bool {
+        guard isReady, acceptsChanges, closeSnapshot == nil, !formatMenuOpen, !blankDragSuspendedForResize,
+              let webView, webView.bounds.contains(point),
+              let snapshot = blankDragSnapshot, matchesBlankDragViewport(snapshot) else { return false }
+        let bounds = webView.bounds
+        let x = point.x - bounds.minX
+        let y = webView.isFlipped ? point.y - bounds.minY : bounds.maxY - point.y
+        return snapshot.rects.contains { $0.contains(NSPoint(x: x, y: y)) }
+    }
+
+    private func matchesBlankDragViewport(_ snapshot: BlankDragSnapshot) -> Bool {
+        guard let webView, let window, webView.pageZoom == 1 else { return false }
+        let size = webView.bounds.size
+        return abs(snapshot.size.width - size.width) < 1 && abs(snapshot.size.height - size.height) < 1
+            && abs(snapshot.scale - window.backingScaleFactor) < 0.001
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        if !blankDragSuspendedForResize && frame.size != newSize { blankDragSnapshot = nil }
+        super.setFrameSize(newSize)
+    }
+
+    override func viewWillStartLiveResize() {
+        super.viewWillStartLiveResize()
+        guard !blankDragSuspendedForResize else { return }
+        blankDragSuspendedForResize = true
+        syncBlankDragResizeState()
+    }
+
+    override func viewDidEndLiveResize() {
+        super.viewDidEndLiveResize()
+        guard blankDragSuspendedForResize else { return }
+        blankDragSuspendedForResize = false
+        syncBlankDragResizeState()
+    }
+
+    private func syncBlankDragResizeState() {
+        blankDragSnapshot = nil
+        guard isReady else { return }
+        blankDragEpoch += 1
+        let size = webView.bounds.size
+        evaluate("window.FloatNotes?.setBlankDragSuspended?.(\(blankDragSuspendedForResize), \(blankDragEpoch), \(size.width), \(size.height));")
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        if let snapshot = blankDragSnapshot, !matchesBlankDragViewport(snapshot) {
+            blankDragSnapshot = nil
+        }
+    }
+
+    private func receiveBlankDragSnapshot(_ body: [String: Any]) {
+        guard let width = body["width"] as? Double, let height = body["height"] as? Double,
+              let scale = body["scale"] as? Double, [width, height, scale].allSatisfy({ $0.isFinite && $0 > 0 }),
+              let values = body["rects"] as? [[String: Double]], values.count <= 48 else { return }
+        let rects = values.compactMap { fields -> NSRect? in
+            guard let x = fields["x"], let y = fields["y"], let w = fields["width"], let h = fields["height"],
+                  [x, y, w, h].allSatisfy(\.isFinite), x >= 0, y >= 0,
+                  w > 0, h > 0, x + w <= width, y + h <= height else { return nil }
+            return NSRect(x: x, y: y, width: w, height: h)
+        }
+        guard rects.count == values.count else { return }
+        let snapshot = BlankDragSnapshot(size: NSSize(width: width, height: height), scale: scale, rects: rects)
+        guard matchesBlankDragViewport(snapshot) else { return }
+        blankDragSnapshot = snapshot
+    }
+
     // MARK: - Swift → JS
+
+    func renderNoteAppearance(_ resolved: ResolvedNoteAppearance) {
+        desiredNoteAppearance = resolved
+        syncNoteAppearance()
+    }
+
+    private func syncNoteAppearance() {
+        guard isReady, let desiredNoteAppearance, desiredNoteAppearance != appliedNoteAppearance,
+              let data = try? JSONEncoder().encode(desiredNoteAppearance),
+              let json = String(data: data, encoding: .utf8) else { return }
+        appliedNoteAppearance = desiredNoteAppearance
+        evaluate("void window.FloatNotes?.setNoteAppearance?.(\(json));", changesLayout: true)
+    }
 
     func load(markdown: String) {
         guard isReady else { pendingLoad = markdown; return }
-        evaluate("window.FloatNotes && void window.FloatNotes.load(\(Self.jsString(markdown)));")
+        evaluate("window.FloatNotes && void window.FloatNotes.load(\(Self.jsString(markdown)));", changesLayout: true)
     }
 
     func setEditable(_ editable: Bool) {
-        evaluate("void (window.FloatNotes && window.FloatNotes.setEditable(\(editable)));")
+        evaluate("void (window.FloatNotes && window.FloatNotes.setEditable(\(editable)));", changesLayout: true)
     }
 
     /// 先暂停编辑，再从 WebKit 取最终快照，包含尚未送达的自动保存内容。
-    func snapshotForClose(completion: @escaping (Bool, String?) -> Void) {
+    func snapshotForClose(suspendChangeBridge: Bool = true, completion: @escaping (Bool, String?) -> Void) {
         guard isReady else { completion(true, nil); return }
         if closeSnapshot != nil {
+            if suspendChangeBridge { closeSnapshot?.suspendChangeBridge = true }
             closeSnapshot?.completions.append(completion)
             return
         }
 
         let id = UUID().uuidString
-        closeSnapshot = (id, [completion])
+        closeSnapshot = (id, suspendChangeBridge, [completion])
+        blankDragSnapshot = nil
         // 本机 SDK 的 callAsyncJavaScript 无法回传结果，复用现有的消息通道。
         webView.evaluateJavaScript("""
         void (async () => {
@@ -185,7 +293,7 @@ final class WebEditorView: NSView {
         guard let snapshot = closeSnapshot, snapshot.id == id else { return }
         closeSnapshot = nil
         if let error { onLog?("[editor] 关窗保存失败: \(error)") }
-        if error == nil { acceptsChanges = false }
+        if error == nil, snapshot.suspendChangeBridge { acceptsChanges = false }
         for completion in snapshot.completions { completion(error == nil, markdown) }
     }
 
@@ -197,6 +305,7 @@ final class WebEditorView: NSView {
     /// 已关窗的 WebKit 回调可能仍在队列里，先断开读写桥再释放窗口。
     func detachFromNote() {
         acceptsChanges = false
+        blankDragSnapshot = nil
         onReady = nil
         onChange = nil
         onTextStyleChange = nil
@@ -212,7 +321,7 @@ final class WebEditorView: NSView {
     func setFormatBarVisible(_ visible: Bool) {
         formatBarVisible = visible
         guard isReady else { return }
-        evaluate("void window.FloatNotes.setFormatBarVisible(\(visible));")
+        evaluate("void window.FloatNotes.setFormatBarVisible(\(visible));", changesLayout: true)
     }
 
     func setAIEnabled(_ enabled: Bool) {
@@ -222,7 +331,7 @@ final class WebEditorView: NSView {
     }
 
     private func syncAIEnabled() {
-        evaluate("void window.FloatNotes.setAIEnabled(\(aiEnabled));")
+        evaluate("void window.FloatNotes.setAIEnabled(\(aiEnabled));", changesLayout: true)
     }
 
     /// 通过已就绪的编辑器序列化当前文档，包含尚未防抖落盘的内容。
@@ -232,15 +341,46 @@ final class WebEditorView: NSView {
         }
     }
 
-    func applyAIResult(_ markdown: String, placement: AIPlacement, selection: String?,
-                       completion: @escaping (AIEditResult) -> Void) {
+    struct AIEditPlan {
+        let before: String
+        let after: String
+        let blockID: String
+        let hasUnpostedChanges: Bool
+    }
+
+    func recordMultimodalSelection(completion: @escaping (String?) -> Void) {
+        guard aiEnabled, isReady, acceptsChanges, closeSnapshot == nil else { completion(nil); return }
+        evaluate("window.FloatNotes?.recordMultimodalSelection()") { result in
+            completion((result as? [String: Any])?["token"] as? String)
+        }
+    }
+
+    func prepareAIResult(_ markdown: String, placement: AIPlacement, selection: String?, operationID: UUID,
+                         requireLiveSelection: Bool = false, completion: @escaping (AIEditResult, AIEditPlan?) -> Void) {
         let token = selection.map(Self.jsString) ?? "null"
+        let id = Self.jsString(operationID.uuidString)
         let expiresAt = Int(Date().addingTimeInterval(Self.aiReplyTimeout).timeIntervalSince1970 * 1_000)
-        let expression = "window.FloatNotes.applyAIResult(\(Self.jsString(markdown)), "
-            + "\(Self.jsString(placement.rawValue)), \(token), \(expiresAt))"
-        callAIEditor(expression) { result in
-            let status = (result?["status"] as? String).flatMap(AIEditResult.init(rawValue:))
-            completion(status ?? .error)
+        let expression = "window.FloatNotes.planAIResult(\(Self.jsString(markdown)), "
+            + "\(Self.jsString(placement.rawValue)), \(token), \(id), \(expiresAt), \(requireLiveSelection))"
+        callAIEditor(expression) { [weak self] result in
+            let status = (result?["status"] as? String).flatMap(AIEditResult.init(rawValue:)) ?? .error
+            guard status == .ok, let before = result?["before"] as? String,
+                  let after = result?["after"] as? String, let block = result?["blockID"] as? String else {
+                self?.finishAIResult(operationID, commit: false)
+                completion(status, nil)
+                return
+            }
+            self?.acceptsChanges = false
+            completion(.ok, AIEditPlan(before: before, after: after, blockID: block,
+                                       hasUnpostedChanges: result?["unposted"] as? Bool == true))
+        }
+    }
+
+    func finishAIResult(_ operationID: UUID, commit: Bool, completion: ((Bool) -> Void)? = nil) {
+        evaluate("window.FloatNotes?.finishAIResult(\(Self.jsString(operationID.uuidString)), \(commit)) ?? false", changesLayout: true) {
+            [weak self] result in
+            self?.acceptsChanges = true
+            completion?(result as? Bool == true)
         }
     }
 
@@ -280,7 +420,7 @@ final class WebEditorView: NSView {
     func dismissFormatMenuIfOpen() -> Bool {
         guard formatMenuOpen else { return false }
         formatMenuOpen = false
-        evaluate("void window.FloatNotes.dismissFormatMenu();")
+        evaluate("void window.FloatNotes.dismissFormatMenu();", changesLayout: true)
         return true
     }
 
@@ -294,16 +434,16 @@ final class WebEditorView: NSView {
         guard isReady,
               let data = try? JSONEncoder().encode(Payload(styles: styles, fonts: Self.fontOptions)),
               let json = String(data: data, encoding: .utf8) else { return }
-        evaluate("void window.FloatNotes.setTextStyles(\(json));")
+        evaluate("void window.FloatNotes.setTextStyles(\(json));", changesLayout: true)
     }
 
     func setFontSize(_ size: Double) {
-        evaluate("void (window.FloatNotes && window.FloatNotes.setFontSize(\(size)));")
+        evaluate("void (window.FloatNotes && window.FloatNotes.setFontSize(\(size)));", changesLayout: true)
     }
 
     /// 往文档末尾追加一段 Markdown（今日笔记用）
     func appendMarkdown(_ markdown: String, completion: @escaping (Bool) -> Void) {
-        evaluate("window.FloatNotes._startAppend(\(Self.jsString(markdown)));") { _ in
+        evaluate("window.FloatNotes._startAppend(\(Self.jsString(markdown)));", changesLayout: true) { _ in
             self.pollAppend(attempt: 0, completion: completion)
         }
     }
@@ -334,21 +474,21 @@ final class WebEditorView: NSView {
         guard appliedBackground != key else { return }
         appliedBackground = key
         evaluate("void (window.FloatNotes && window.FloatNotes.setBackground("
-               + "\(Self.jsString(key)), \(isDark)));")
+               + "\(Self.jsString(key)), \(isDark)));", changesLayout: true)
     }
 
     /// 正文字体（CSS font-family）
     func setFontFamily(_ css: String) {
-        evaluate("void (window.FloatNotes && window.FloatNotes.setFontFamily(\(Self.jsString(css))));")
+        evaluate("void (window.FloatNotes && window.FloatNotes.setFontFamily(\(Self.jsString(css))));", changesLayout: true)
     }
 
     /// mode: "auto" | "light" | "dark"
     func setTheme(_ mode: String) {
-        evaluate("void (window.FloatNotes && window.FloatNotes.setTheme(\(Self.jsString(mode))));")
+        evaluate("void (window.FloatNotes && window.FloatNotes.setTheme(\(Self.jsString(mode))));", changesLayout: true)
     }
 
     func focusEditor() {
-        evaluate("window.FloatNotes && window.FloatNotes.focus();")
+        evaluate("window.FloatNotes && window.FloatNotes.focus();", changesLayout: true)
         window?.makeFirstResponder(webView)
     }
 
@@ -368,8 +508,16 @@ final class WebEditorView: NSView {
     }
 
     /// 在编辑器里执行任意 JS 并把结果回传（自检 / 调试用）
-    func evaluate(_ js: String, completion: ((Any?) -> Void)? = nil) {
-        webView.evaluateJavaScript(js) { [weak self] result, error in
+    func evaluate(_ js: String, changesLayout: Bool = false, completion: ((Any?) -> Void)? = nil) {
+        let script: String
+        if changesLayout && isReady {
+            blankDragSnapshot = nil
+            blankDragEpoch += 1
+            script = "window.FloatNotes?.invalidateBlankDrag?.(\(blankDragEpoch));\n" + js
+        } else {
+            script = js
+        }
+        webView.evaluateJavaScript(script) { [weak self] result, error in
             if let error {
                 self?.onLog?("[editor] JS 执行出错: \(error.localizedDescription)")
             }
@@ -377,21 +525,16 @@ final class WebEditorView: NSView {
         }
     }
 
-    /// 执行一段可以返回 Promise 的 JS。
-    /// `evaluateJavaScript` 拿到 Promise 对象会报 "unsupported type"，
-    /// 必须用 `callAsyncJavaScript` 才能正确 await 出结果。
-    /// （该方法标了 NS_REFINED_FOR_SWIFT，Swift 侧只有 async 版本，没有 completionHandler 版本。）
+    /// 执行一段可以返回 Promise 的 JS，等待 WebKit 回传求值结果。
     func evaluateAsync(_ body: String,
                        arguments: [String: Any] = [:],
                        completion: @escaping (Any?) -> Void) {
-        Task { @MainActor in
-            do {
-                let value = try await webView.callAsyncJavaScript(
-                    body, arguments: arguments, in: nil, in: .page
-                )
+        webView.callAsyncJavaScript(body, arguments: arguments, in: nil, in: .page) { [weak self] result in
+            switch result {
+            case .success(let value):
                 completion(value)
-            } catch {
-                self.onLog?("[editor] JS 异步执行出错: \(error.localizedDescription)")
+            case .failure(let error):
+                self?.onLog?("[editor] JS 异步执行出错: \(error.localizedDescription)")
                 completion(nil)
             }
         }
@@ -401,6 +544,18 @@ final class WebEditorView: NSView {
         let data = try! JSONSerialization.data(withJSONObject: [s], options: [])
         let arr = String(data: data, encoding: .utf8)!
         return String(arr.dropFirst().dropLast())   // 去掉外层 [ ]
+    }
+}
+
+extension WebEditorView: WKNavigationDelegate {
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        blankDragSnapshot = nil
+        blankDragEpoch += 1
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        blankDragSnapshot = nil
+        blankDragEpoch += 1
     }
 }
 
@@ -414,6 +569,9 @@ extension WebEditorView: WKScriptMessageHandler {
         switch type {
         case "ready":
             isReady = true
+            appliedNoteAppearance = nil
+            syncNoteAppearance()
+            if blankDragSuspendedForResize { syncBlankDragResizeState() }
             onLog?("[editor] ✓ 编辑器就绪")
             setFormatBarVisible(formatBarVisible)
             if aiEnabled { syncAIEnabled() }
@@ -425,6 +583,15 @@ extension WebEditorView: WKScriptMessageHandler {
 
         case "change":
             if acceptsChanges { onChange?(body["markdown"] as? String ?? "") }
+
+        case "blankDragSnapshot", "blankDragInvalidated":
+            guard isReady, acceptsChanges, !blankDragSuspendedForResize, message.frameInfo.isMainFrame,
+                  message.frameInfo.request.url?.scheme == EditorSchemeHandler.scheme,
+                  body["epoch"] as? Int == blankDragEpoch else { return }
+            blankDragSnapshot = nil
+            if type == "blankDragSnapshot" {
+                receiveBlankDragSnapshot(body)
+            }
 
         case "textStyleChange":
             // 和正文变更一样，关窗快照返回前仍接收已在 WebKit 发出的消息。

@@ -1,4 +1,5 @@
 import AppKit
+import os
 
 /// 多笔记窗口管理：新建 / 打开 / 关闭 / 位置记忆 / 层级 / 全部收起 / 会话恢复。
 final class NoteWindowManager: NSObject, NSWindowDelegate {
@@ -15,6 +16,14 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     private(set) var isChangingNotesDirectory = false
     private var editorAIRequest = UUID()
     private var nameDialog: NoteNameDialog?
+    private weak var interactionPanel: NotePanel?
+    private var frameInteraction: WindowFrameInteraction?
+    private let frameSignposter = OSSignposter(subsystem: "com.xy.floatnotes", category: "WindowGeometry")
+    private var frameSignpost: OSSignpostIntervalState?
+    private var frameReleaseWatch: Timer?
+    private var frameReleaseObserved = false
+    private var systemAppearanceObservation: NSKeyValueObservation?
+    private var appearancePreview: (identity: NoteAppearanceIdentity, overrides: NoteAppearanceOverrides?, defaults: NoteAppearance.Defaults?)?
 
     var onLog: ((String) -> Void)?
 
@@ -28,6 +37,39 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
             forName: Settings.didChange, object: nil, queue: .main
         ) { [weak self] _ in
             self?.applySettings()
+        }
+        let center = NotificationCenter.default
+        center.addObserver(forName: Settings.noteAppearanceDefaultsDidChange, object: nil, queue: .main) { [weak self] _ in
+            self?.refreshNoteAppearances()
+        }
+        center.addObserver(forName: NoteStore.appearanceDidChange, object: nil, queue: .main) { [weak self] note in
+            if let identity = note.object as? NoteAppearanceIdentity {
+                self?.refreshNoteAppearances(for: identity)
+            }
+        }
+        systemAppearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.refreshNoteAppearances() }
+        }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.recoverFramesAfterScreenChange()
+        }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didHideNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.cancelFrameInteraction()
+        }
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.addObserver(forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+                              object: nil, queue: .main) { [weak self] _ in
+            self?.refreshNoteAppearances()
+        }
+        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification,
+                     NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.cancelFrameInteraction()
+            }
         }
     }
 
@@ -46,11 +88,23 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     // MARK: - 打开
 
     @discardableResult
-    func open(_ id: String, focus: Bool = true, prefill: String? = nil) -> NotePanel? {
-        guard !isChangingNotesDirectory, !savingBeforeQuit else { return nil }
+    func open(_ id: String, focus: Bool = true, prefill: String? = nil, createIfMissing: Bool = true,
+              edgeFrame: NSRect? = nil) -> NotePanel? {
+        guard MeetingPrivacyShield.allowsSensitivePresentation, !isChangingNotesDirectory, !savingBeforeQuit else { return nil }
+        let store = NoteStore.shared
+        if !createIfMissing, !FileManager.default.isReadableFile(atPath: store.url(for: id).path) { return nil }
         if let existing = panels[id] {
-            restoreVisibility()
+            if existing.isInEdgePage, notesInOperation.contains(id) { return nil }
+            if edgeFrame == nil { restoreVisibility() }
             if existing.isCollapsed { existing.setCollapsed(false) }
+            if let edgeFrame {
+                existing.setEdgePage(true)
+                existing.setFrame(edgeFrame, display: true)
+                rememberSession()
+            } else if existing.isInEdgePage, !existing.isVisible {
+                existing.setEdgePage(false)
+                rememberSession()
+            }
             existing.orderFrontRegardless()
             if focus { existing.makeKey() }
             return existing
@@ -63,13 +117,15 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         // 而自己新建的窗口一切正常 —— 表现出来就是「只有刚打开那个窗口存不住」。
         // 根子上是「有的窗口有文件、有的没有」这种不一致，这里一次性消灭掉：
         // 只要窗口开出来，磁盘上就一定有对应的 .md。
-        let store = NoteStore.shared
-        store.touchNote(id)
+        if createIfMissing { store.touchNote(id) }
         // 用户可能在 WebKit 就绪前就关窗。先把预填内容加入待写队列。
         if let prefill { store.scheduleSave(id, markdown: prefill) }
 
-        let frame = store.loadFrame(for: id) ?? defaultFrame()
+        let frame = edgeFrame ?? Self.safeFrame(store.loadFrame(for: id) ?? defaultFrame())
         let panel = NotePanel(noteID: id, frame: frame, level: currentLevel)
+        panel.setEdgePage(edgeFrame != nil)
+        panel.noteAppearanceIdentity = store.appearanceIdentity(for: id)
+        panel.setHasEdgeTab(panel.noteAppearanceIdentity.flatMap { EdgeTabs.shared.noteTab(for: $0) } != nil)
         panel.delegate = self
 
         let editor = WebEditorView(frame: .zero)
@@ -78,10 +134,11 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
             guard let self, let editor, let panel, self.panels[panel.noteID] === panel else { return }
             // 磁盘上的相对附件路径由编辑器通过 floatnotes:// 加载。
             let currentID = panel.noteID
-            let markdown = (currentID == id ? prefill : nil) ?? store.load(currentID)
+            let disk = store.loadForEditor(currentID)
+            let markdown = (currentID == id ? prefill : nil) ?? disk
             editor.load(markdown: NoteStore.toEditorForm(markdown))
             editor.setTextStyles(Settings.shared.textStyles(for: currentID))
-            self.applyAppearance(to: panel, editor: editor)
+            self.applyNoteAppearance(to: panel)
             NotificationCenter.default.post(name: .floatNotesEditorReady, object: nil)
         }
         editor.onChange = { [weak self, weak panel] markdown in
@@ -111,11 +168,13 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
             if let panel { self?.askAIAboutNote(command, in: panel, anchor: anchor) }
         }
         panel.onRenameRequest = { [weak self, weak panel] in
-            if let panel { self?.promptRenameNote(panel.noteID, attachedTo: panel) }
+            if let panel, let identity = panel.noteAppearanceIdentity {
+                self?.promptRenameNote(panel.noteID, attachedTo: panel, identity: identity)
+            }
         }
         editor.setAIEnabled(Settings.shared.aiEnabled)
         panel.attachEditor(editor)
-        applyAppearance(to: panel, editor: nil)
+        applyNoteAppearance(to: panel)
 
         panels[id] = panel
         markActive(id)
@@ -127,6 +186,21 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         onLog?("[window] 新建窗口 \(id) | level=\(currentLevel.rawValue) "
              + "| 当前共 \(panels.count) 个")
         return panel
+    }
+
+    func openEdgePage(_ id: String, identity: NoteAppearanceIdentity, frame: NSRect) -> NotePanel? {
+        guard !notesInOperation.contains(id), NoteStore.shared.resolveAppearanceIdentity(identity) == id,
+              panels[id] == nil || panels[id]?.noteAppearanceIdentity == identity else { return nil }
+        return open(id, focus: false, createIfMissing: false, edgeFrame: frame)
+    }
+
+    func recordFreeWindow(_ panel: NotePanel, near pointer: CGPoint) {
+        guard panels[panel.noteID] === panel else { return }
+        var target = panel.frame
+        target.origin = CGPoint(x: pointer.x - target.width / 2, y: pointer.y - target.height + 24)
+        panel.setFrame(Self.safeFrame(target, pointer: pointer), display: true)
+        NoteStore.shared.saveFrame(panel.frameForPersistence, for: panel.noteID)
+        rememberSession()
     }
 
     func newNote() {
@@ -145,7 +219,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     }
 
     func promptNewNote(attachedTo parent: NSWindow? = nil) {
-        presentNameDialog(title: "新建笔记", actionTitle: "创建",
+        presentNameDialog(title: L10n.text("新建笔记"), actionTitle: L10n.text("创建"),
                           initialName: NoteStore.shared.newNoteID(), attachedTo: parent,
                           submit: { name, respond in
                               respond(Result { try self.createNote(named: name) })
@@ -155,17 +229,23 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     }
 
     func promptRenameNote(_ id: String, attachedTo parent: NSWindow,
+                          identity: NoteAppearanceIdentity? = nil,
                           completion: @escaping (String) -> Void = { _ in }) {
-        presentNameDialog(title: "重命名笔记", actionTitle: "重命名",
+        presentNameDialog(title: L10n.text("重命名笔记"), actionTitle: L10n.text("重命名"),
                           initialName: id, attachedTo: parent,
                           submit: { name, respond in
-                              self.renameNote(id, to: name, completion: respond)
+                              if let identity, NoteStore.shared.resolveAppearanceIdentity(identity) != id {
+                                  respond(.failure(NoteActionRouter.TargetUnavailable()))
+                                  return
+                              }
+                              self.renameNote(id, to: name, identity: identity, completion: respond)
                           }, completion: completion)
     }
 
     private func presentNameDialog(title: String, actionTitle: String, initialName: String,
                                    attachedTo parent: NSWindow?, submit: @escaping NoteNameDialog.Submit,
                                    completion: @escaping (String) -> Void) {
+        guard MeetingPrivacyShield.allowsSensitivePresentation else { return }
         if let nameDialog {
             nameDialog.makeKeyAndOrderFront(nil)
             return
@@ -241,6 +321,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
 
     func closeAfterSaving(_ id: String, completion: @escaping (Bool) -> Void = { _ in }) {
         guard let panel = panels[id] else { completion(true); return }
+        cancelFrameInteraction(for: panel)
         guard beginNoteOperation(id) else { completion(false); return }
         saveBeforeClosing(panel) { [weak self] saved in
             guard let self else { completion(false); return }
@@ -253,11 +334,12 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     /// 退出时先保存每个编辑器，同时保留打开的笔记供下次恢复。
     func saveBeforeQuitting(completion: @escaping (Bool) -> Void) {
         guard !isChangingNotesDirectory else { completion(false); return }
+        cancelFrameInteraction()
         savingBeforeQuit = true
         noteOperations.notify(queue: .main) {
             self.saveAllOpenNotes { saved in
                 if saved {
-                    let openIDs = self.openIDs.sorted()
+                    let openIDs = self.restorablePanelIDs
                     NoteStore.shared.rememberOpenNotes(openIDs)
                     self.onLog?("[session] 已保存退出前的 \(openIDs.count) 个笔记")
                 } else {
@@ -276,7 +358,12 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
             completion(.failure(NoteStore.DirectoryChangeError.busy))
             return
         }
+        MainActor.assumeIsolated { TeleprompterCoordinator.shared.libraryWillChange() }
+        cancelFrameInteraction()
         isChangingNotesDirectory = true
+        EdgeTabs.shared.libraryWillChange()
+        MainActor.assumeIsolated { DraftInboxWindow.shared.hideForLibraryChange() }
+        NoteAppearancePopover.shared.close()
         noteOperations.notify(queue: .main) {
             self.saveAllOpenNotes { saved in
                 let store = NoteStore.shared
@@ -293,6 +380,8 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
                     for panel in self.panels.values { panel.editorView?.resumeEditing() }
                 }
                 self.isChangingNotesDirectory = false
+                EdgeTabs.shared.libraryDidChange()
+                if case .success = result { MainActor.assumeIsolated { LibraryOperations.shared.activate() } }
                 completion(result)
             }
         }
@@ -319,6 +408,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     }
 
     private func saveBeforeClosing(_ panel: NotePanel, showError: Bool = true,
+                                   identity: NoteAppearanceIdentity? = nil,
                                    completion: @escaping (Bool) -> Void) {
         let id = panel.noteID
         let store = NoteStore.shared
@@ -328,9 +418,14 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         }
         editor.snapshotForClose { [weak self, weak panel, weak editor] ready, markdown in
             guard let panel, self?.panels[id] === panel else { completion(true); return }
+            if let identity, store.resolveAppearanceIdentity(identity) != id {
+                editor?.resumeEditing()
+                completion(false)
+                return
+            }
             guard ready else {
                 editor?.resumeEditing()
-                if showError { CaptureToast.shared.show("「\(id)」保存未完成，请重试", accent: .systemRed) }
+                if showError { CaptureToast.shared.show(L10n.text("「\(id)」保存未完成，请重试"), accent: .systemRed) }
                 completion(false)
                 return
             }
@@ -343,7 +438,8 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         }
     }
 
-    func renameNote(_ id: String, to name: String, completion: @escaping (Result<String, Error>) -> Void) {
+    func renameNote(_ id: String, to name: String, identity: NoteAppearanceIdentity? = nil,
+                    completion: @escaping (Result<String, Error>) -> Void) {
         let store = NoteStore.shared
         let newID: String
         do {
@@ -353,8 +449,9 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
             return
         }
         guard newID != id else { completion(.success(id)); return }
+        if let panel = panels[id] { cancelFrameInteraction(for: panel) }
 
-        performFileChange(for: id, completion: completion) { panel in
+        performFileChange(for: id, identity: identity, completion: completion) { panel in
             defer { panel?.editorView?.resumeEditing() }
             guard self.panels[newID] == nil else { throw NoteStore.FileChangeError.exists(newID) }
             let renamedID = try store.rename(id, to: newID)
@@ -363,7 +460,6 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
                 self.panels[renamedID] = panel
                 if let index = self.recentNoteIDs.firstIndex(of: id) { self.recentNoteIDs[index] = renamedID }
                 panel.updateNoteID(renamedID)
-                store.saveFrame(panel.frameForPersistence, for: renamedID)
                 self.rememberSession()
             }
             self.notifyChanged()
@@ -372,8 +468,10 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         }
     }
 
-    func moveNoteToTrash(_ id: String, completion: @escaping (Result<Void, Error>) -> Void) {
-        performFileChange(for: id, completion: completion) { panel in
+    func moveNoteToTrash(_ id: String, identity: NoteAppearanceIdentity? = nil,
+                         completion: @escaping (Result<Void, Error>) -> Void) {
+        if let panel = panels[id] { cancelFrameInteraction(for: panel) }
+        performFileChange(for: id, identity: identity, completion: completion) { panel in
             do {
                 try NoteStore.shared.moveToTrash(id)
             } catch {
@@ -398,7 +496,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
             let editor = panel?.editorView
             defer { editor?.resumeEditing() }
             guard store.appendText(markdown, to: id) else { return false }
-            editor?.load(markdown: NoteStore.toEditorForm(store.load(id)))
+            editor?.load(markdown: NoteStore.toEditorForm(store.loadForEditor(id)))
             return true
         }
     }
@@ -424,8 +522,13 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     }
 
     private func performFileChange<Value>(for id: String,
+                                          identity: NoteAppearanceIdentity? = nil,
                                           completion: @escaping (Result<Value, Error>) -> Void,
                                           change: @escaping (NotePanel?) throws -> Value) {
+        if let identity, NoteStore.shared.resolveAppearanceIdentity(identity) != id {
+            completion(.failure(NoteActionRouter.TargetUnavailable()))
+            return
+        }
         guard beginNoteOperation(id) else {
             completion(.failure(NoteStore.FileChangeError.busy(id)))
             return
@@ -433,6 +536,10 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         let panel = panels[id]
         let finish: (Bool) -> Void = { saved in
             let result = Result {
+                if let identity, NoteStore.shared.resolveAppearanceIdentity(identity) != id {
+                    panel?.editorView?.resumeEditing()
+                    throw NoteActionRouter.TargetUnavailable()
+                }
                 guard saved else { throw NoteStore.FileChangeError.unsaved(id) }
                 return try change(panel)
             }
@@ -440,7 +547,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
             completion(result)
         }
         if let panel {
-            saveBeforeClosing(panel, showError: false, completion: finish)
+            saveBeforeClosing(panel, showError: false, identity: identity, completion: finish)
         } else {
             finish(true)
         }
@@ -454,6 +561,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
 
     /// 归档前保存并锁定这批编辑器，避免旧的网页编辑器快照覆盖刚归档的内容。
     func withSavedNotesForTriage<Value>(_ ids: Set<String>,
+                                       requireCleanEditors: Bool = false,
                                        change: @escaping () -> (Value, Set<String>),
                                        completion: @escaping (Result<Value, Error>) -> Void) {
         var locked: [String] = []
@@ -468,25 +576,63 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
 
         let group = DispatchGroup()
         var saved = true
+        var preparationError: Error?
+        let notes = NoteStore.shared
         for id in locked {
-            if let panel = panels[id] {
+            if requireCleanEditors {
+                if notes.pendingMarkdown(for: id) != nil {
+                    preparationError = LibraryOperations.Failure.editorHasUnpostedChanges(id)
+                    continue
+                }
+                guard let panel = panels[id] else { continue }
+                guard let editor = panel.editorView, editor.hasLoadedDocumentForPresentation,
+                      notes.editorMatchesDisk(id) else {
+                    preparationError = LibraryOperations.Failure.versionChanged(id)
+                    continue
+                }
+                // A passive drop must not silently publish or discard dirty editor text.
+                // Freeze and inspect the existing save bridge without scheduling any save.
+                group.enter()
+                editor.snapshotForClose(suspendChangeBridge: false) { ready, unposted in
+                    if !ready || unposted != nil || notes.pendingMarkdown(for: id) != nil {
+                        preparationError = LibraryOperations.Failure.editorHasUnpostedChanges(id)
+                    } else if !notes.editorMatchesDisk(id) {
+                        preparationError = LibraryOperations.Failure.versionChanged(id)
+                    }
+                    group.leave()
+                }
+            } else if let panel = panels[id] {
                 group.enter()
                 saveBeforeClosing(panel, showError: false) { ready in
                     saved = saved && ready
                     group.leave()
                 }
             } else {
-                let ready = NoteStore.shared.flushPendingWrite(for: id)
+                let ready = notes.flushPendingWrite(for: id)
                 saved = saved && ready
             }
         }
         group.notify(queue: .main) {
             let result: Result<Value, Error>
-            if saved {
+            if let preparationError {
+                result = .failure(preparationError)
+            } else if requireCleanEditors, let id = locked.first(where: { notes.pendingMarkdown(for: $0) != nil }) {
+                // The editor is already read-only, but a previously queued edit
+                // might have crossed the bridge while the snapshot finished.
+                result = .failure(LibraryOperations.Failure.editorHasUnpostedChanges(id))
+            } else if saved {
                 let (value, changed) = change()
                 for id in changed {
-                    self.panels[id]?.editorView?.load(markdown: NoteStore.toEditorForm(NoteStore.shared.load(id)))
+                    if let panel = self.panels[id], (try? notes.aiSnapshot(id))?.data == nil,
+                       !FileManager.default.fileExists(atPath: notes.url(for: id).path) {
+                        self.removePanel(panel)
+                        panel.delegate = nil
+                        panel.close()
+                    } else {
+                        self.panels[id]?.editorView?.load(markdown: NoteStore.toEditorForm(notes.loadForEditor(id)))
+                    }
                 }
+                if !changed.isEmpty { self.rememberSession(); self.notifyChanged() }
                 result = .success(value)
             } else {
                 result = .failure(NoteStore.DirectoryChangeError.unsaved)
@@ -512,8 +658,12 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     }
 
     private func removePanel(_ panel: NotePanel) {
+        EdgeTabs.shared.panelClosed(panel)
         let id = panel.noteID
-        NoteStore.shared.saveFrame(panel.frameForPersistence, for: id)
+        if interactionPanel === panel { discardFrameInteraction(restoring: false) }
+        if let identity = panel.noteAppearanceIdentity, appearancePreview?.identity == identity {
+            appearancePreview = nil
+        }
         panel.editorView?.detachFromNote()
         panel.onAIRequest = nil
         panel.onRenameRequest = nil
@@ -526,13 +676,16 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     private func restoreVisibility() {
         guard hiddenAll else { return }
         hiddenAll = false
-        for (_, p) in panels { p.orderFrontRegardless() }
+        for p in panels.values where !p.isInEdgePage { p.orderFrontRegardless() }
         notifyChanged()
     }
 
     func toggleAll() {
+        guard MeetingPrivacyShield.allowsSensitivePresentation else { return }
+        cancelFrameInteraction()
         hiddenAll.toggle()
-        for (_, p) in panels {
+        if hiddenAll { EdgeTabs.shared.dismissSidePage() }
+        for p in panels.values where !p.isInEdgePage {
             if hiddenAll { p.orderOut(nil) } else { p.orderFrontRegardless() }
         }
         notifyChanged()
@@ -541,22 +694,28 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
 
     /// 全部收起 / 展开。传 force 可指定目标状态而非切换。
     func collapseAll(force: Bool? = nil) {
+        guard MeetingPrivacyShield.allowsSensitivePresentation else { return }
         let target = force ?? !isCollapsed
-        guard panels.values.contains(where: { $0.isCollapsed != target }) else { return }
-        for panel in panels.values { panel.setCollapsed(target) }
+        if target { EdgeTabs.shared.dismissSidePage() }
+        let free = panels.values.filter { !$0.isInEdgePage }
+        guard free.contains(where: { $0.isCollapsed != target }) else { return }
+        for panel in free { panel.setCollapsed(target) }
         onLog?("[window] 全部\(target ? "收起" : "展开")（\(panels.count) 个窗口）")
     }
 
-    var isCollapsed: Bool { !panels.isEmpty && panels.values.allSatisfy(\.isCollapsed) }
+    var isCollapsed: Bool {
+        let free = panels.values.filter { !$0.isInEdgePage }
+        return !free.isEmpty && free.allSatisfy(\.isCollapsed)
+    }
 
     // MARK: - 设置
 
     private static let selectionAIPrompts: [(id: String, prompt: AIPopupPanel.Prompt)] = [
-        ("summarize", .init(title: "提炼要点", text: "提炼要点。仅概括选中文字的核心内容与结论。")),
-        ("rewrite", .init(title: "润色改写", text: "润色改写选中文字，保持原意与语种，仅输出改写后的内容。")),
-        ("translate", .init(title: "中英互译", text: "中英互译。中文译成英文，英文译成简体中文，只输出译文。")),
-        ("explain", .init(title: "解释概念", text: "解释选中文字中的概念。用通俗表达说明含义，可举简短例子。")),
-        ("checklist", .init(title: "转为待办清单", text: "转为待办清单，每项以标准 Markdown 的 - [ ] 开头。只输出清单，不加代码围栏，不编造任务。")),
+        ("summarize", .init(title: L10n.text("提炼要点"), text: "提炼要点。仅概括选中文字的核心内容与结论。")),
+        ("rewrite", .init(title: L10n.text("润色改写"), text: "润色改写选中文字，保持原意与语种，仅输出改写后的内容。")),
+        ("translate", .init(title: L10n.text("中英互译"), text: "中英互译。中文译成英文，英文译成简体中文，只输出译文。")),
+        ("explain", .init(title: L10n.text("解释概念"), text: "解释选中文字中的概念。用通俗表达说明含义，可举简短例子。")),
+        ("checklist", .init(title: L10n.text("转为待办清单"), text: "转为待办清单，每项以标准 Markdown 的 - [ ] 开头。只输出清单，不加代码围栏，不编造任务。")),
     ]
 
     private func canUseEditorAI(_ panel: NotePanel?, noteID: String, directory: URL) -> Bool {
@@ -574,14 +733,14 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         let instruction = prompts.first { $0.id == selection.preset }?.prompt.text
         guard instruction != nil || selection.preset == "custom" else { return }
         editorAIRequest = UUID()
-        AIPopupPanel.show(title: "选字 AI", context: "笔记「\(id)」中的选中文字：\n\(selection.text)",
+        AIPopupPanel.show(title: L10n.text("选字 AI"), context: "笔记「\(id)」中的选中文字：\n\(selection.text)",
                           preview: selection.text, anchor: selection.anchor ?? panel.frame,
                           prompts: prompts.map(\.prompt),
                           actions: [
-                            aiEditAction("替换选中", .replace, panel: panel, noteID: id,
-                                         directory: directory, selection: selection.token),
-                            aiEditAction("插到下方", .below, panel: panel, noteID: id,
-                                         directory: directory, selection: selection.token),
+                            aiEditAction("替换选中", .replace, panel: panel, noteID: id, directory: directory,
+                                         displayTitle: L10n.text("替换选中"), selection: selection.token),
+                            aiEditAction("插到下方", .below, panel: panel, noteID: id, directory: directory,
+                                         displayTitle: L10n.text("插到下方"), selection: selection.token),
                           ], initialPrompt: instruction)
     }
 
@@ -595,39 +754,136 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
             guard let self, let panel, self.editorAIRequest == request,
                   self.canUseEditorAI(panel, noteID: id, directory: directory) else { return }
             guard let markdown, !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                CaptureToast.shared.show(markdown == nil ? "暂时无法读取笔记，请稍后重试" : "这篇笔记还没有正文",
+                CaptureToast.shared.show(markdown == nil ? L10n.text("暂时无法读取笔记，请稍后重试") : L10n.text("这篇笔记还没有正文"),
                                          accent: .systemOrange)
                 return
             }
             let prompts = NotePanel.AICommand.allCases.compactMap { choice in
                 choice.prompt.map { AIPopupPanel.Prompt(title: choice.title, text: $0) }
             }
-            AIPopupPanel.show(title: "全文 AI 助手", context: "笔记「\(id)」当前全文：\n\(NoteStore.toDiskForm(markdown))",
+            AIPopupPanel.show(title: L10n.text("全文 AI 助手"), context: "笔记「\(id)」当前全文：\n\(NoteStore.toDiskForm(markdown))",
                               anchor: anchor, prompts: prompts, actions: [
-                                self.aiEditAction("插入文首", .start, panel: panel, noteID: id, directory: directory),
-                                self.aiEditAction("追加文末", .end, panel: panel, noteID: id, directory: directory),
+                                self.aiEditAction("插入文首", .start, panel: panel, noteID: id, directory: directory,
+                                                  displayTitle: L10n.text("插入文首")),
+                                self.aiEditAction("追加文末", .end, panel: panel, noteID: id, directory: directory,
+                                                  displayTitle: L10n.text("追加文末")),
                               ], initialPrompt: command.prompt)
         }
     }
 
+    @MainActor
+    func replaceSelectionWithMultimodal(_ markdown: String, title: String, displayTitle: String,
+                                        assets: [ReversibleOperation.Change], target: NoteAppearanceIdentity,
+                                        permitted: @escaping @MainActor () -> Bool, completion: @escaping (Bool) -> Void) {
+        guard permitted(), let id = NoteStore.shared.resolveAppearanceIdentity(target), let panel = panels[id],
+              panel.noteAppearanceIdentity == target, let editor = panel.editorView else {
+            CaptureToast.shared.show(L10n.text("请在当前笔记中选中文字后再替换"), accent: .systemOrange)
+            completion(false)
+            return
+        }
+        let directory = NoteStore.shared.root
+        editor.recordMultimodalSelection { [weak self, weak panel] token in
+            MainActor.assumeIsolated {
+                guard let self, let panel, permitted(), let token,
+                      NoteStore.shared.resolveAppearanceIdentity(target) == id else {
+                    CaptureToast.shared.show(L10n.text("当前选区已失效，请返回笔记重新选择"), accent: .systemOrange)
+                    completion(false)
+                    return
+                }
+                let action = self.aiEditAction(title, .replace, panel: panel, noteID: id, directory: directory,
+                    displayTitle: displayTitle, selection: token, requirements: .init(assets: assets, permitted: permitted, completed: completion))
+                action.perform(markdown)
+            }
+        }
+    }
+
+    private struct MultimodalReplacement {
+        let assets: [ReversibleOperation.Change]
+        let permitted: @MainActor () -> Bool
+        let completed: (Bool) -> Void
+    }
+
     private func aiEditAction(_ title: String, _ placement: WebEditorView.AIPlacement, panel: NotePanel,
-                              noteID: String, directory: URL, selection: String? = nil) -> AIPopupPanel.Action {
-        AIPopupPanel.Action(title: title) { [weak self, weak panel] markdown in
-            guard let self, self.canUseEditorAI(panel, noteID: noteID, directory: directory),
-                  let editor = panel?.editorView else {
-                CaptureToast.shared.show("笔记窗口已变更或正在保存，请重试", accent: .systemOrange)
+                              noteID: String, directory: URL, displayTitle: String? = nil, selection: String? = nil,
+                              requirements: MultimodalReplacement? = nil) -> AIPopupPanel.Action {
+        let manager = self
+        let expectedLibrary = NoteStore.shared.appearanceLibraryID()
+        let actionName = displayTitle ?? title
+        return AIPopupPanel.Action(title: actionName) { [weak manager, weak panel] markdown in
+            guard requirements?.permitted() != false, let manager, let panel, let library = expectedLibrary,
+                  manager.canUseEditorAI(panel, noteID: noteID, directory: directory),
+                  let editor = panel.editorView, manager.beginNoteOperation(noteID) else {
+                CaptureToast.shared.show(L10n.text("笔记窗口已变更或正在保存，请重试"), accent: .systemOrange)
+                requirements?.completed(false)
                 return
             }
-            editor.applyAIResult(markdown, placement: placement, selection: selection) { result in
-                switch result {
-                case .ok:
-                    CaptureToast.shared.show("已应用到「\(noteID)」")
-                case .stale:
-                    CaptureToast.shared.show("原选区所在的笔记已修改，请重新选中文字", accent: .systemOrange)
-                case .empty:
-                    CaptureToast.shared.show("回答没有可插入的内容", accent: .systemOrange)
-                case .disabled, .error:
-                    CaptureToast.shared.show("暂时无法应用回答，请重试", accent: .systemOrange)
+            let operationID = UUID()
+            editor.prepareAIResult(markdown, placement: placement, selection: selection, operationID: operationID,
+                                   requireLiveSelection: requirements != nil) { status, plan in
+                func end(commit: Bool) {
+                    editor.finishAIResult(operationID, commit: commit) { applied in
+                        if commit, !applied, manager.panels[noteID] === panel {
+                            editor.load(markdown: NoteStore.toEditorForm(NoteStore.shared.loadForEditor(noteID)))
+                        }
+                        manager.finishNoteOperation(noteID)
+                        requirements?.completed(commit)
+                    }
+                }
+                guard MainActor.assumeIsolated({ requirements?.permitted() != false }) else {
+                    end(commit: false)
+                    return
+                }
+                guard let plan else {
+                    switch status {
+                    case .stale: CaptureToast.shared.show(L10n.text("原选区所在的笔记已修改，请重新选中文字"), accent: .systemOrange)
+                    case .empty: CaptureToast.shared.show(L10n.text("回答没有可插入的内容"), accent: .systemOrange)
+                    default: CaptureToast.shared.show(L10n.text("暂时无法应用回答，请重试"), accent: .systemOrange)
+                    }
+                    end(commit: false)
+                    return
+                }
+                let notes = NoteStore.shared
+                do {
+                    guard notes.appearanceLibraryID() == library, !manager.isChangingNotesDirectory,
+                          manager.panels[noteID] === panel else { throw LibraryOperations.Failure.libraryChanged }
+                    if plan.hasUnpostedChanges || notes.hasPendingWrite(noteID) {
+                        notes.scheduleSave(noteID, markdown: plan.before)
+                        guard notes.flushPendingWrite(for: noteID) else { throw NoteStore.FileChangeError.unsaved(noteID) }
+                    } else if !notes.editorMatchesDisk(noteID) {
+                        throw LibraryOperations.Failure.versionChanged(noteID)
+                    }
+                    let snapshot = try notes.aiSnapshot(noteID)
+                    let before = try LibraryOperations.markdown(snapshot)
+                    guard snapshot.data != nil,
+                          let patch = NoteAITextPatch.apply(before: NoteStore.toDiskForm(plan.before),
+                            after: NoteStore.toDiskForm(plan.after), to: before) else {
+                        throw LibraryOperations.Failure.versionChanged(noteID)
+                    }
+                    let label = "\(title) · \(noteID)"
+                    guard LibraryOperations.confirmWrite(title: "\(actionName) · \(noteID)", before: patch.removed, after: patch.inserted) else {
+                        end(commit: false)
+                        return
+                    }
+                    guard MainActor.assumeIsolated({ requirements?.permitted() != false }),
+                          Settings.shared.aiEnabled, notes.appearanceLibraryID() == library,
+                          !manager.isChangingNotesDirectory, manager.panels[noteID] === panel else {
+                        throw LibraryOperations.Failure.libraryChanged
+                    }
+                    let references = DraftAttachmentReferences.inMarkdown(before)
+                        .union(DraftAttachmentReferences.inMarkdown(patch.result))
+                    let operation = ReversibleOperation(operationID: operationID, libraryID: library,
+                        kind: placement == .replace ? .replaceAI : .insertAI, title: label,
+                        changes: (requirements?.assets ?? []) + [.init(target: .note(noteID), before: snapshot.data, after: Data(patch.result.utf8),
+                                        blockChanges: [.init(blockID: plan.blockID, afterOffset: patch.offsetAfter,
+                                                            before: patch.removed, after: patch.inserted)],
+                                        expectedVersion: snapshot.version)], attachmentReferences: references)
+                    let record = try LibraryOperations.shared.commit(operation)
+                    end(commit: true)
+                    LibraryOperations.shared.showCommitted(record)
+                    if requirements == nil { AIPopupPanel.markCurrentOutputSaved(markdown) }
+                } catch {
+                    end(commit: false)
+                    CaptureToast.shared.show(error.localizedDescription, accent: .systemOrange)
                 }
             }
         }
@@ -645,22 +901,37 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
             panel.editorView?.setAIEnabled(Settings.shared.aiEnabled)
             if panel.isPinnedOnTop { panel.applyFloating(level: lvl) }
             panel.editorView?.setTextStyles(Settings.shared.textStyles(for: panel.noteID))
-            applyAppearance(to: panel, editor: panel.editorView)
         }
         onLog?("[settings] 已应用：层级=\(lvl.rawValue) 字号=\(Int(fs))pt "
                + "字体=\(FontCatalog.label(for: family))")
     }
 
-    private func applyAppearance(to panel: NotePanel, editor: WebEditorView?) {
-        let id = panel.noteID
-        let theme = Settings.shared.theme(for: id)
-        let background = Settings.shared.background(for: id)
-        let isDarkBackground = background == "none" ? nil : BackgroundCatalog.isDark(background)
-        panel.updateHeaderAppearance(theme: theme, isDarkBackground: isDarkBackground)
-        panel.applyAppearance(opacity: Settings.shared.opacity(for: id))
-        let editorTheme = isDarkBackground.map { $0 ? "dark" : "light" } ?? theme
-        editor?.setTheme(editorTheme)
-        editor?.setBackground(background, isDark: isDarkBackground ?? false)
+    func refreshNoteAppearances(for identity: NoteAppearanceIdentity? = nil) {
+        for panel in panels.values where identity == nil || panel.noteAppearanceIdentity == identity {
+            applyNoteAppearance(to: panel)
+        }
+    }
+
+    func previewNoteAppearance(for identity: NoteAppearanceIdentity,
+                               overrides: NoteAppearanceOverrides? = nil,
+                               defaults: NoteAppearance.Defaults? = nil) {
+        if overrides == nil && defaults == nil {
+            if appearancePreview?.identity == identity { appearancePreview = nil }
+        } else {
+            appearancePreview = (identity, overrides, defaults)
+        }
+        refreshNoteAppearances(for: identity)
+    }
+
+    private func applyNoteAppearance(to panel: NotePanel) {
+        let preview = appearancePreview.flatMap { $0.identity == panel.noteAppearanceIdentity ? $0 : nil }
+        let overrides = preview?.overrides
+            ?? panel.noteAppearanceIdentity.flatMap { NoteStore.shared.appearanceOverrides(for: $0) } ?? .init()
+        let resolved = NoteAppearance.resolve(overrides: overrides,
+            defaults: preview?.defaults ?? Settings.shared.noteAppearanceDefaults,
+            systemDark: NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua,
+            reducedTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency)
+        panel.renderNoteAppearance(resolved)
     }
 
     /// ⌥⌘L：在「普通置顶」和「盖住菜单栏」之间切换
@@ -676,30 +947,34 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     /// 避免把自己刚写的又读回来打断正在输入的用户。
     func reloadFromDisk(_ ids: Set<String>, force: Bool = false) {
         guard !isChangingNotesDirectory else { return }
-        var reloaded: [String] = []
-        var skipped: [String] = []
+        let store = NoteStore.shared
+        let scope = store.root
         for id in ids {
-            guard let panel = panels[id],
-                  let editor = panel.editorView else { continue }
-
-            // 本地还有没落盘的输入 → 跳过，绝不覆盖用户正在打的内容。
-            // force = true 用于归档这类「文件已被本程序正式改写」的场景。
-            if !force, NoteStore.shared.hasPendingWrite(id) {
-                skipped.append(id)
+            guard let panel = panels[id], let editor = panel.editorView else { continue }
+            if !force, store.editorMatchesDisk(id) { continue }
+            if store.hasPendingWrite(id) {
+                _ = store.flushPendingWrite(for: id)
                 continue
             }
-
-            let disk = NoteStore.shared.load(id)
-            if NoteStore.shared.lastWrittenContent(id) == disk { continue }
-
-            editor.load(markdown: NoteStore.toEditorForm(disk))
-            reloaded.append(id)
-        }
-        if !skipped.isEmpty {
-            onLog?("[sync] 跳过（有未保存输入）：\(skipped.joined(separator: ", "))")
-        }
-        if !reloaded.isEmpty {
-            onLog?("[sync] 外部改动已同步：\(reloaded.joined(separator: ", "))")
+            guard beginNoteOperation(id) else { continue }
+            editor.snapshotForClose { [weak self, weak panel, weak editor] ready, unposted in
+                guard let self else { return }
+                defer { self.finishNoteOperation(id); editor?.resumeEditing() }
+                guard let panel, let editor, self.panels[id] === panel, store.root == scope, ready else { return }
+                if let unposted {
+                    store.scheduleSave(id, markdown: unposted)
+                    _ = store.flushPendingWrite(for: id)
+                    return
+                }
+                if store.hasPendingWrite(id) { _ = store.flushPendingWrite(for: id); return }
+                let identity = store.appearanceIdentity(for: id)
+                if panel.noteAppearanceIdentity != identity {
+                    panel.noteAppearanceIdentity = identity
+                    self.applyNoteAppearance(to: panel)
+                }
+                editor.load(markdown: NoteStore.toEditorForm(store.loadForEditor(id)))
+                self.onLog?("[sync] 已读取外部版本：\(id)")
+            }
         }
     }
 
@@ -735,7 +1010,11 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     private func rememberSession() {
         // AppKit 会在退出阶段逐个关闭窗口。保留已经记录的退出前会话。
         guard !savingBeforeQuit else { return }
-        NoteStore.shared.rememberOpenNotes(Array(panels.keys).sorted())
+        NoteStore.shared.rememberOpenNotes(restorablePanelIDs)
+    }
+
+    private var restorablePanelIDs: [String] {
+        panels.values.filter { !$0.isInEdgePage }.map(\.noteID).sorted()
     }
 
     private func notifyChanged() {
@@ -771,6 +1050,179 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         }.joined(separator: "\n")
     }
 
+    // MARK: - Window geometry interaction
+
+    var isTrackingWindowGeometry: Bool { frameInteraction?.isTracking == true }
+
+    func isTrackingWindowGeometry(for panel: NotePanel) -> Bool {
+        interactionPanel === panel && isTrackingWindowGeometry
+    }
+
+    func beginFrameMove(_ panel: NotePanel, source: WindowFrameInteraction.MoveSource, at pointer: NSPoint) {
+        beginFrameInteraction(panel, kind: .move(source), at: pointer)
+    }
+
+    private func beginFrameInteraction(_ panel: NotePanel, kind: WindowFrameInteraction.Kind, at pointer: NSPoint) {
+        guard frameInteraction == nil, panels[panel.noteID] === panel, panel.isVisible,
+              !savingBeforeQuit, !isChangingNotesDirectory, !notesInOperation.contains(panel.noteID) else { return }
+        interactionPanel = panel
+        let interaction = WindowFrameInteraction(kind: kind, frame: panel.frame, pointer: pointer,
+                                                 startDisplay: panel.screen.flatMap(Self.displayNumber))
+        frameInteraction = interaction
+        if interaction.isTracking {
+            beginTrackingFrame(interaction.id)
+            if EdgeTabs.shared.isStarted { EdgeTabs.shared.setNativeResize(true) }
+        }
+    }
+
+    @discardableResult
+    func updateFrameMove(to pointer: NSPoint) -> Bool {
+        guard let panel = interactionPanel, var interaction = frameInteraction else { return false }
+        let wasTracking = interaction.isTracking
+        guard let origin = interaction.moveOrigin(to: pointer) else { return false }
+        frameInteraction = interaction
+        if !wasTracking { beginTrackingFrame(interaction.id) }
+        if panel.frame.origin != origin { panel.setFrameOrigin(origin) }
+        if EdgeTabs.shared.isStarted { EdgeTabs.shared.trackWindowMove(panel, gesture: interaction.id, pointer: pointer) }
+        return true
+    }
+
+    func finishFrameMove(at pointer: NSPoint) {
+        guard let panel = interactionPanel, let interaction = frameInteraction,
+              case .move = interaction.kind else { return }
+        guard interaction.isTracking else {
+            clearFrameInteraction()
+            return
+        }
+        updateFrameMove(to: pointer)
+        guard frameInteraction?.id == interaction.id else { return }
+        completeFrameInteraction(panel, pointer: pointer)
+    }
+
+    @discardableResult
+    func cancelFrameInteraction(for target: NotePanel? = nil, onlyTracking: Bool = false) -> Bool {
+        guard let interaction = frameInteraction, !onlyTracking || interaction.isTracking else { return false }
+        if let target, target !== interactionPanel { return false }
+        if interaction.kind == .liveResize, interactionPanel?.inLiveResize == true {
+            // AppKit owns the nested resize loop. Hold the write gate until it actually ends.
+            frameInteraction?.resizeInterrupted = true
+        } else {
+            discardFrameInteraction(restoring: true)
+        }
+        return true
+    }
+
+    func discardFrameInteractionForTermination() {
+        discardFrameInteraction(restoring: false)
+    }
+
+    private func discardFrameInteraction(restoring: Bool) {
+        guard let interaction = frameInteraction else { return }
+        let panel = interactionPanel
+        if EdgeTabs.shared.isStarted { EdgeTabs.shared.cancelWindowMove() }
+        clearFrameInteraction()
+        guard interaction.isTracking else { return }
+        defer { endTrackingFrame() }
+        if restoring, let panel, panel.isVisible {
+            let recovered = Self.safeFrame(interaction.startFrame, startDisplay: interaction.startDisplay)
+            if panel.frame != recovered { panel.setFrame(recovered, display: true) }
+        }
+    }
+
+    private func clearFrameInteraction() {
+        frameInteraction = nil
+        interactionPanel = nil
+    }
+
+    private func beginTrackingFrame(_ id: UUID) {
+        NoteStore.shared.beginFrameInteraction()
+        if frameSignposter.isEnabled {
+            frameSignpost = frameSignposter.beginInterval("Window geometry gesture", id: frameSignposter.makeSignpostID())
+        }
+        // A nested AppKit tracking loop can consume mouse-up before the local monitor sees it.
+        // Give ordinary event delivery a grace tick, then roll back a gesture with no owner.
+        frameReleaseObserved = false
+        let check = Timer(timeInterval: 0.08, repeats: true) { [weak self] timer in
+            guard let self, let interaction = self.frameInteraction, interaction.id == id else {
+                timer.invalidate()
+                return
+            }
+            if interaction.kind == .liveResize, self.interactionPanel?.inLiveResize == true { return }
+            if NSEvent.pressedMouseButtons & 1 != 0 {
+                self.frameReleaseObserved = false
+                return
+            }
+            if self.frameReleaseObserved {
+                self.discardFrameInteraction(restoring: true)
+            } else {
+                self.frameReleaseObserved = true
+            }
+        }
+        frameReleaseWatch = check
+        RunLoop.main.add(check, forMode: .common)
+    }
+
+    private func endTrackingFrame() {
+        frameReleaseWatch?.invalidate()
+        frameReleaseWatch = nil
+        if let frameSignpost {
+            frameSignposter.endInterval("Window geometry gesture", frameSignpost)
+            self.frameSignpost = nil
+        }
+        NoteStore.shared.endFrameInteraction()
+        if EdgeTabs.shared.isStarted { EdgeTabs.shared.setNativeResize(false) }
+    }
+
+    private func completeFrameInteraction(_ panel: NotePanel, pointer: NSPoint) {
+        guard interactionPanel === panel, let interaction = frameInteraction, interaction.isTracking else { return }
+        let edgeEnd: EdgeTabs.MoveEnd
+        if interaction.kind != .liveResize, EdgeTabs.shared.isStarted {
+            edgeEnd = EdgeTabs.shared.endWindowMove(panel, gesture: interaction.id,
+                                                startFrame: interaction.startFrame, pointer: pointer)
+        } else { edgeEnd = .ordinary }
+        clearFrameInteraction()
+        endTrackingFrame()
+        switch edgeEnd {
+        case .attach(let attachment):
+            if EdgeTabs.shared.commitWindowAttachment(panel, to: attachment) { return }
+        case .restoreSidePage:
+            panel.setFrame(interaction.startFrame, display: true)
+            return
+        case .detachSidePage:
+            EdgeTabs.shared.finishSidePageDetach(panel)
+            rememberSession()
+        case .ordinary:
+            if panel.isInEdgePage { return }
+        }
+        let settled = Self.safeFrame(panel.frame, startDisplay: interaction.startDisplay,
+                                     pointer: interaction.kind == .liveResize ? nil : pointer)
+        if settled != panel.frame { panel.setFrame(settled, display: true) }
+        if panel.frame != interaction.startFrame {
+            NoteStore.shared.saveFrame(panel.frameForPersistence, for: panel.noteID)
+        }
+    }
+
+    private func recoverFramesAfterScreenChange() {
+        cancelFrameInteraction()
+        for panel in panels.values where panel !== interactionPanel {
+            let frame = Self.safeFrame(panel.frame)
+            if frame != panel.frame { panel.setFrame(frame, display: true) }
+        }
+    }
+
+    private static func displayNumber(_ screen: NSScreen) -> UInt32? {
+        (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+    }
+
+    private static func safeFrame(_ frame: NSRect, startDisplay: UInt32? = nil, pointer: NSPoint? = nil) -> NSRect {
+        let screens = NSScreen.screens
+        let start = startDisplay.flatMap { number in screens.firstIndex { displayNumber($0) == number } }
+        let index = WindowFrameInteraction.displayIndex(for: frame, displays: screens.map(\.frame),
+                                                        startingAt: start, pointer: pointer)
+        guard let screen = index.map({ screens[$0] }) ?? NSScreen.main ?? screens.first else { return frame }
+        return WindowFrameInteraction.clamp(frame, to: screen.visibleFrame)
+    }
+
     // MARK: - NSWindowDelegate
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -785,7 +1237,7 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         removePanel(w)
         rememberSession()
         notifyChanged()
-        onLog?("[window] 关闭 \(w.noteID)，位置已记住")
+        onLog?("[window] 关闭 \(w.noteID)")
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -793,18 +1245,33 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
         markActive(w.noteID)
     }
 
-    func windowDidMove(_ notification: Notification) {
-        guard let w = notification.object as? NotePanel else { return }
-        NoteStore.shared.saveFrame(w.frameForPersistence, for: w.noteID)
+    func windowDidResignKey(_ notification: Notification) {
+        if let panel = notification.object as? NotePanel { cancelFrameInteraction(for: panel) }
     }
 
-    func windowDidResize(_ notification: Notification) {
-        guard let w = notification.object as? NotePanel else { return }
-        NoteStore.shared.saveFrame(w.frameForPersistence, for: w.noteID)
+    func windowWillMiniaturize(_ notification: Notification) {
+        if let panel = notification.object as? NotePanel { cancelFrameInteraction(for: panel) }
+    }
+
+    func windowWillStartLiveResize(_ notification: Notification) {
+        guard let panel = notification.object as? NotePanel else { return }
+        if frameInteraction?.kind == .liveResize { return }
+        cancelFrameInteraction()
+        beginFrameInteraction(panel, kind: .liveResize, at: NSEvent.mouseLocation)
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        guard let panel = notification.object as? NotePanel, interactionPanel === panel,
+              let interaction = frameInteraction, interaction.kind == .liveResize else { return }
+        if interaction.resizeInterrupted || NSEvent.pressedMouseButtons & 1 != 0 {
+            discardFrameInteraction(restoring: true)
+        } else {
+            completeFrameInteraction(panel, pointer: NSEvent.mouseLocation)
+        }
     }
 }
 
-private final class NoteNameDialog: NSPanel, NSTextFieldDelegate {
+private final class NoteNameDialog: MeetingSensitivePanel, NSTextFieldDelegate {
     typealias Submit = (String, @escaping (Result<String, Error>) -> Void) -> Void
 
     private static let width: CGFloat = 360
@@ -813,7 +1280,7 @@ private final class NoteNameDialog: NSPanel, NSTextFieldDelegate {
 
     private let field: NSTextField
     private let warning = NSTextField(wrappingLabelWithString: "")
-    private let cancelButton = NSButton(title: "取消", target: nil, action: nil)
+    private let cancelButton = NSButton(title: L10n.text("取消"), target: nil, action: nil)
     private let confirmButton: NSButton
     private let submitName: Submit
     private var hasFocusedField = false
@@ -834,8 +1301,8 @@ private final class NoteNameDialog: NSPanel, NSTextFieldDelegate {
 
         let heading = NSTextField(labelWithString: title)
         heading.font = .boldSystemFont(ofSize: 15)
-        field.placeholderString = "笔记名称"
-        field.setAccessibilityLabel("笔记名称")
+        field.placeholderString = L10n.text("笔记名称")
+        field.setAccessibilityLabel(L10n.text("笔记名称"))
         field.setAccessibilityIdentifier("FloatNotesNoteName")
         field.delegate = self
         initialFirstResponder = field

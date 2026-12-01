@@ -14,6 +14,7 @@ extension ImageOCR {
         let noteID: String
         let canCreateNote: Bool
         let displayTitle: String
+        let isToday: Bool
 
         init?() {
             let windows = NoteWindowManager.shared
@@ -23,7 +24,8 @@ extension ImageOCR {
             root = NoteStore.shared.root
             noteID = active ?? today
             canCreateNote = active == nil
-            displayTitle = noteID == today ? "今日笔记" : noteID
+            isToday = noteID == today
+            displayTitle = isToday ? L10n.text("今日笔记") : noteID
         }
 
         var isAvailable: Bool {
@@ -41,7 +43,7 @@ extension ImageOCR {
             target = nil
         case .appendToNote:
             guard let latest = Destination() else {
-                report("正在切换笔记目录，请稍后重试", accent: .systemOrange, completion: completion)
+                report(L10n.text("正在切换笔记目录，请稍后重试"), accent: .systemOrange, completion: completion)
                 return
             }
             target = latest
@@ -50,7 +52,7 @@ extension ImageOCR {
         recognize(original) { result in
             switch result {
             case .success(.noText):
-                report("未识别到可提取的文字", accent: .systemOrange, completion: completion)
+                report(L10n.text("未识别到可提取的文字"), accent: .systemOrange, completion: completion)
             case .success(.text(let text)):
                 if let target {
                     append(markdown(for: text), to: target, completion: completion)
@@ -58,79 +60,85 @@ extension ImageOCR {
                     let pasteboard = NSPasteboard.general
                     pasteboard.clearContents()
                     guard pasteboard.setString(text, forType: .string) else {
-                        report("无法复制识别文字，请重试", accent: .systemRed, completion: completion)
+                        report(L10n.text("无法复制识别文字，请重试"), accent: .systemRed, completion: completion)
                         return
                     }
-                    report("已复制识别文字（\(text.filter { !$0.isWhitespace }.count) 字）", completion: completion)
+                    report(L10n.text("已复制识别文字（\(text.filter { !$0.isWhitespace }.count) 字）"), completion: completion)
                 }
             case .failure(let error):
                 AppDelegate.log("[ocr] 识别失败 \(error)")
-                report("文字识别失败，请重试", accent: .systemRed, completion: completion)
+                report(L10n.text("文字识别失败，请重试"), accent: .systemRed, completion: completion)
             }
         }
     }
 
     /// Accepts the native-resolution composite, including any visible annotations.
-    static func insertImage(_ image: CGImage, caption: String? = nil, completion: (() -> Void)? = nil) {
+    static func insertImage(_ image: CGImage, completion: (() -> Void)? = nil) {
         guard let target = Destination() else {
-            report("正在切换笔记目录，请稍后重试", accent: .systemOrange, completion: completion)
+            report(L10n.text("正在切换笔记目录，请稍后重试"), accent: .systemOrange, completion: completion)
             return
         }
         DispatchQueue.global(qos: .userInitiated).async {
             let data = pngData(for: image)
             DispatchQueue.main.async {
                 guard target.isAvailable else {
-                    report("笔记或存储位置已变更，请重试", accent: .systemOrange, completion: completion)
+                    report(L10n.text("笔记或存储位置已变更，请重试"), accent: .systemOrange, completion: completion)
                     return
                 }
                 guard let data, let name = NoteStore.shared.saveAttachment(
                     data: data, preferredName: nil, mime: "image/png"
                 ) else {
-                    report("无法保存钉图附件，请检查存储位置", accent: .systemRed, completion: completion)
+                    report(L10n.text("无法保存钉图附件，请检查存储位置"), accent: .systemRed, completion: completion)
                     return
                 }
                 let imageLink = "![钉图](attachments/\(name))"
-                let markup = caption.map { aiMarkup($0, imageLink: imageLink, target: target) } ?? imageLink
-                append(markup,
+                append(imageLink,
                        to: target, attachmentName: name, completion: completion)
             }
         }
     }
 
-    static func appendAIAnswerToNote(_ answer: String) {
-        guard let target = Destination() else {
-            report("正在切换笔记目录，请稍后重试", accent: .systemOrange, completion: nil)
+    static func saveTemporaryDraft(_ image: CGImage, completion: @escaping (Bool) -> Void) {
+        let root = NoteStore.shared.root
+        guard let libraryID = NoteStore.shared.appearanceLibraryID(),
+              !NoteWindowManager.shared.isChangingNotesDirectory else {
+            report(L10n.text("正在切换笔记目录，请稍后重试"), accent: .systemOrange) { completion(false) }
             return
         }
-        append(aiMarkup(answer, imageLink: nil, target: target), to: target, completion: nil)
-    }
-
-    private static func aiMarkup(_ answer: String, imageLink: String?, target: Destination) -> String {
-        let image = imageLink.map { $0 + "\n\n" } ?? ""
-        guard target.displayTitle == "今日笔记" else { return image + "**AI 解读**\n\n" + answer }
-        // One pin is one item in triage, even when the answer contains level-two headings.
-        let clock = DateFormatter()
-        clock.dateFormat = "HH:mm"
-        let time = clock.string(from: Date())
-        let quote = answer.split(separator: "\n", omittingEmptySubsequences: false)
-            .map { $0.isEmpty ? ">" : "> \($0)" }.joined(separator: "\n")
-        return "## \(time) · 钉图 AI\n\n" + image + "**AI 解读**\n\n" + quote
+        DispatchQueue.global(qos: .userInitiated).async {
+            let data = pngData(for: image)
+            DispatchQueue.main.async {
+                guard root == NoteStore.shared.root, libraryID == NoteStore.shared.appearanceLibraryID(),
+                      !NoteWindowManager.shared.isChangingNotesDirectory else {
+                    CaptureToast.shared.show(L10n.text("笔记库已更改，请重新保存草稿"), accent: .systemOrange)
+                    completion(false)
+                    return
+                }
+                guard let data else {
+                    CaptureToast.shared.show(L10n.text("无法准备钉图，请重试"), accent: .systemRed)
+                    completion(false)
+                    return
+                }
+                completion(LibraryOperations.shared.savePinnedDraft(title: "钉图草稿", image: data))
+            }
+        }
     }
 
     private static func append(_ markdown: String, to target: Destination, attachmentName: String? = nil,
                                completion: (() -> Void)?) {
         guard target.isAvailable else {
             discardAttachment(attachmentName, from: target)
-            report("笔记或存储位置已变更，请重试", accent: .systemOrange, completion: completion)
+            report(L10n.text("笔记或存储位置已变更，请重试"), accent: .systemOrange, completion: completion)
             return
         }
         NoteWindowManager.shared.appendCapture(to: target.noteID, markdown: markdown) { saved in
             if saved {
-                let action = target.displayTitle == "今日笔记" ? "已写入" : "已追加到"
-                report("\(action)「\(target.displayTitle)」", completion: completion)
+                let message = target.isToday ? L10n.text("已写入「\(target.displayTitle)」")
+                    : L10n.text("已追加到「\(target.displayTitle)」")
+                report(message, completion: completion)
             } else {
                 discardAttachment(attachmentName, from: target)
-                report("无法写入「\(target.displayTitle)」，请检查存储位置后重试",
+                report(L10n.text("无法写入「\(target.displayTitle)」，请检查存储位置后重试"),
                        accent: .systemRed, completion: completion)
             }
         }

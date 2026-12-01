@@ -1,6 +1,6 @@
 import AppKit
 
-// M0 Spike — 悬浮笔记 App 技术验证
+// M0 Spike — 悬页 App 技术验证
 //
 // 验证目标：
 //   S1 悬浮面板能否盖住浏览器全屏
@@ -14,6 +14,7 @@ import AppKit
 // NSApplication.delegate 是 weak/unowned，必须自己持强引用
 var strongDelegate: AppDelegate?
 
+_ = L10n.activeLanguage
 let app = NSApplication.shared
 let delegate = AppDelegate()
 strongDelegate = delegate

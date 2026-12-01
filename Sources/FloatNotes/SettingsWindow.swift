@@ -10,14 +10,14 @@ enum AIProviderPreset: String, CaseIterable {
 
     var label: String {
         switch self {
-        case .custom: return "自定义"
+        case .custom: return L10n.text("自定义")
         case .openAI: return "OpenAI"
         case .deepSeek: return "DeepSeek"
-        case .qwen: return "通义千问 (Qwen)"
-        case .glm: return "智谱 GLM"
+        case .qwen: return L10n.text("通义千问 (Qwen)")
+        case .glm: return L10n.text("智谱 GLM")
         case .kimi: return "Kimi (Moonshot)"
         case .openRouter: return "OpenRouter"
-        case .ollama: return "本机 Ollama"
+        case .ollama: return L10n.text("本机 Ollama")
         }
     }
 
@@ -37,6 +37,7 @@ enum AIProviderPreset: String, CaseIterable {
 
 /// 设置项的 SwiftUI 模型：读写都落到 Settings（UserDefaults）
 final class SettingsModel: ObservableObject {
+    @Published var appLanguage: AppLanguage { didSet { Settings.shared.appLanguage = appLanguage } }
     @Published var coverMenuBar: Bool        { didSet { Settings.shared.coverMenuBar = coverMenuBar } }
     @Published var hideInScreenShare: Bool   { didSet { Settings.shared.hideInScreenShare = hideInScreenShare } }
     @Published var showFloatingBall: Bool    { didSet { Settings.shared.showFloatingBall = showFloatingBall } }
@@ -56,7 +57,6 @@ final class SettingsModel: ObservableObject {
     }
     @Published var captureMode: String       { didSet { Settings.shared.captureMode = captureMode } }
     @Published var showInDock: Bool          { didSet { Settings.shared.showInDock = showInDock } }
-    @Published var noteBackground: String    { didSet { Settings.shared.noteBackground = noteBackground } }
 
     enum AITestState {
         case idle, testing, success(Int), failure(String)
@@ -72,6 +72,7 @@ final class SettingsModel: ObservableObject {
     @Published var aiBaseURL: String {
         didSet {
             Settings.shared.aiBaseURL = aiBaseURL
+            aiVisionImageLimit = Settings.shared.aiVisionImageLimit
             markCustomAIPreset()
             resetAIConnectionTest()
         }
@@ -79,13 +80,18 @@ final class SettingsModel: ObservableObject {
     @Published var aiModelName: String {
         didSet {
             Settings.shared.aiModelName = aiModelName
+            aiVisionImageLimit = Settings.shared.aiVisionImageLimit
             markCustomAIPreset()
             resetAIConnectionTest()
         }
     }
     @Published var aiVisionModelName: String {
-        didSet { Settings.shared.aiVisionModelName = aiVisionModelName }
+        didSet {
+            Settings.shared.aiVisionModelName = aiVisionModelName
+            aiVisionImageLimit = Settings.shared.aiVisionImageLimit
+        }
     }
+    @Published private(set) var aiVisionImageLimit: Int
     @Published var aiAPIKey = "" {
         didSet {
             guard !isLoadingAIKey else { return }
@@ -111,6 +117,7 @@ final class SettingsModel: ObservableObject {
 
     init() {
         let s = Settings.shared
+        appLanguage = s.appLanguage
         coverMenuBar = s.coverMenuBar
         hideInScreenShare = s.hideInScreenShare
         showFloatingBall = s.showFloatingBall
@@ -122,13 +129,18 @@ final class SettingsModel: ObservableObject {
         noteFontFamily = s.noteFontFamily
         captureMode = s.captureMode
         showInDock = s.showInDock
-        noteBackground = s.noteBackground
         aiEnabled = s.aiEnabled
         aiPreset = AIProviderPreset(rawValue: s.aiProviderPreset) ?? .custom
         aiBaseURL = s.aiBaseURL
         aiModelName = s.aiModelName
         aiVisionModelName = s.aiVisionModelName
+        aiVisionImageLimit = s.aiVisionImageLimit
         if aiEnabled { loadAIKeyIfNeeded() }
+    }
+
+    func setAIImageLimit(_ number: Int) {
+        Settings.shared.aiVisionImageLimit = number
+        aiVisionImageLimit = Settings.shared.aiVisionImageLimit
     }
 
     func applyAIPreset(_ selected: AIProviderPreset) {
@@ -220,58 +232,72 @@ final class SettingsModel: ObservableObject {
 struct SettingsView: View {
     @ObservedObject var model: SettingsModel
     @State private var showAPIKey = false
+    @State private var ballShortcut = FloatingBallShortcut.preference
+    @State private var earStyle = EdgeEarStyle.tornPaper
 
     var body: some View {
         Form {
+            generalSection
             storageLocationSection
             aiSection
 
             Section {
-                Toggle("共享屏幕或录屏时隐藏悬浮窗", isOn: $model.hideInScreenShare)
-                Text("尝试从共享画面隐藏悬浮笔记、钉图、悬浮球和提示。第三方会议或录屏软件可能仍会捕获这些窗口，请以共享预览为准。")
+                Toggle(L10n.text("悬页截图中过滤自身浮窗"), isOn: $model.hideInScreenShare)
+                Text(L10n.text("设置本地窗口属性，供悬页自己的截图过滤使用。第三方会议应用决定共享范围，会议提词需在独立接收端核验。"))
                     .font(.caption).foregroundStyle(.secondary)
             } header: {
-                Label("投屏隐私", systemImage: "eye.slash")
+                Label(L10n.text("悬页截图"), systemImage: "eye.slash")
             }
 
             Section {
-                Toggle("盖住菜单栏和程序坞", isOn: $model.coverMenuBar)
+                Toggle(L10n.text("盖住菜单栏和程序坞"), isOn: $model.coverMenuBar)
                 Text(model.coverMenuBar
-                     ? "笔记会浮在菜单栏和 Dock 之上，真正做到「谁也别想挡住我」。"
-                     : "笔记浮在所有普通窗口之上，但会让开菜单栏和 Dock。推荐日常使用。")
+                     ? L10n.text("笔记会浮在菜单栏和 Dock 之上，真正做到「谁也别想挡住我」。")
+                     : L10n.text("笔记浮在所有普通窗口之上，但会让开菜单栏和 Dock。推荐日常使用。"))
                     .font(.caption).foregroundStyle(.secondary)
             } header: {
-                Label("置顶行为", systemImage: "pin.fill")
+                Label(L10n.text("置顶行为"), systemImage: "pin.fill")
             }
 
             Section {
-                Toggle("在程序坞中显示图标", isOn: $model.showInDock)
+                Toggle(L10n.text("在程序坞中显示图标"), isOn: $model.showInDock)
                 Text(model.showInDock
-                     ? "有 Dock 图标，也能用 ⌘Tab 切过来，更容易找到这个 App。"
-                     : "纯菜单栏 App，不占 Dock、不进 ⌘Tab，更安静。")
+                     ? L10n.text("有 Dock 图标，也能用 ⌘Tab 切过来，更容易找到这个 App。")
+                     : L10n.text("纯菜单栏 App，不占 Dock、不进 ⌘Tab，更安静。"))
                     .font(.caption).foregroundStyle(.secondary)
 
-                Toggle("显示悬浮球", isOn: $model.showFloatingBall)
-                Text("随时按 ⌥⌘B 隐藏 / 显示；也可以右键悬浮球，或从菜单栏里切。")
+                Toggle(L10n.text("显示悬页入口"), isOn: $model.showFloatingBall)
+                Text(L10n.text("悬页有焦点时按 ⌥⌘B 切换。菜单栏也有同一操作。"))
                     .font(.caption).foregroundStyle(.secondary)
-                Picker("贴边位置", selection: $model.ballEdge) {
-                    Text("屏幕右侧").tag("right")
-                    Text("屏幕左侧").tag("left")
+                HStack {
+                    Text(L10n.text("悬浮球全局快捷键"))
+                    Spacer()
+                    FloatingBallShortcutRecorder(value: $ballShortcut)
+                        .frame(minWidth: 144, idealWidth: 160, maxWidth: 180)
+                    if ballShortcut != nil {
+                        Button(L10n.text("清除")) { ballShortcut = nil }
+                    }
+                }
+                Text(L10n.text("默认未设置。录入时按下一个带修饰键的字母或数字。"))
+                    .font(.caption).foregroundStyle(.secondary)
+                Picker(L10n.text("贴边位置"), selection: $model.ballEdge) {
+                    Text(L10n.text("屏幕右侧")).tag("right")
+                    Text(L10n.text("屏幕左侧")).tag("left")
                 }
                 .pickerStyle(.segmented)
                 .disabled(!model.showFloatingBall)
-                Button("把悬浮球移回边缘") {
+                Button(L10n.text("把悬浮球移回边缘")) {
                     NotificationCenter.default.post(name: .floatNotesResetBall, object: nil)
                 }
                 .disabled(!model.showFloatingBall)
-                Text("悬浮球可以拖到屏幕任意位置，靠近左右边缘时会自动吸附。")
+                Text(L10n.text("整合模式可在菜单栏的「侧边索引标签」中设置。独立悬浮球可拖动，靠近左右边缘时会自动吸附。"))
                     .font(.caption).foregroundStyle(.secondary)
             } header: {
-                Label("启动按钮", systemImage: "circle.circle")
+                Label(L10n.text("启动按钮"), systemImage: "circle.circle")
             }
 
             Section {
-                Toggle("开机自动启动", isOn: $model.launchAtLogin)
+                Toggle(L10n.text("开机自动启动"), isOn: $model.launchAtLogin)
                     .onChange(of: model.launchAtLogin) { _, _ in
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                             model.refreshLoginStatus()
@@ -281,37 +307,37 @@ struct SettingsView: View {
                     Text(model.launchAtLoginNote)
                         .font(.caption).foregroundStyle(.secondary)
                 }
-                Picker("启动后", selection: $model.launchBehavior) {
-                    Text("打开笔记目录").tag("library")
-                    Text("恢复上次打开的笔记").tag("restore")
+                Picker(L10n.text("启动后"), selection: $model.launchBehavior) {
+                    Text(L10n.text("打开笔记目录")).tag("library")
+                    Text(L10n.text("恢复上次打开的笔记")).tag("restore")
                 }
                 if model.launchBehavior == "restore" {
-                    Toggle("启动时收起全部笔记", isOn: $model.collapseOnLaunch)
-                    Text("恢复的笔记先收成细条，随时可以用 ⌥⌘R 展开。")
+                    Toggle(L10n.text("启动时收起全部笔记"), isOn: $model.collapseOnLaunch)
+                    Text(L10n.text("恢复的笔记先收成细条，随时可以用 ⌥⌘R 展开。"))
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
-                    Text("启动后在目录中选择要打开的笔记，上次的悬浮窗不会自动铺开。")
+                    Text(L10n.text("启动后在目录中选择要打开的笔记，上次的悬浮窗不会自动铺开。"))
                         .font(.caption).foregroundStyle(.secondary)
                 }
             } header: {
-                Label("启动", systemImage: "power")
+                Label(L10n.text("启动"), systemImage: "power")
             }
 
             Section {
                 HStack {
-                    Text("默认正文字号")
+                    Text(L10n.text("默认正文字号"))
                     Slider(value: $model.noteFontSize, in: TextStyleSlot.body.sizeRange, step: 1)
                     Text("\(Int(model.noteFontSize)) pt")
                         .monospacedDigit().frame(width: 44, alignment: .trailing)
                 }
-                Picker("默认正文字体", selection: $model.noteFontFamily) {
+                Picker(L10n.text("默认正文字体"), selection: $model.noteFontFamily) {
                     ForEach(FontCatalog.all, id: \.key) { f in
                         Text(f.label).tag(f.key)
                     }
                 }
                 // 实时预览
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("预览：读书笔记，笔记读书。")
+                    Text(L10n.text("预览：读书笔记，笔记读书。"))
                         .font(.custom(FontCatalog.previewFont(for: model.noteFontFamily)
                                       ?? ".AppleSystemUIFont",
                                       size: model.noteFontSize))
@@ -323,57 +349,69 @@ struct SettingsView: View {
                 }
                 .padding(.vertical, 4)
             } header: {
-                Label("编辑器 · 字体", systemImage: "textformat.size")
+                Label(L10n.text("编辑器 · 字体"), systemImage: "textformat.size")
             }
 
             Section {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 68), spacing: 8)], spacing: 10) {
-                    ForEach(BackgroundCatalog.all, id: \.key) { opt in
-                        backgroundCell(opt, selected: model.noteBackground == opt.key) {
-                            model.noteBackground = opt.key
-                        }
-                    }
-                }
-                .padding(.vertical, 4)
-                Text("所有笔记的默认背景。想给某一篇单独设，用菜单栏里的「当前笔记 › 背景」。")
-                    .font(.caption).foregroundStyle(.secondary)
-                Text("选了背景之后主题会跟着背景走（浅底配深字、深底配浅字），否则会看不清。")
+                Button(L10n.text("设置默认外观…")) { SettingsWindowController.shared.showAppearanceDefaults() }
+                Text(L10n.text("只更新继承对应字段的笔记。单篇调整从该笔记的「⋯」打开。"))
                     .font(.caption).foregroundStyle(.secondary)
             } header: {
-                Label("笔记背景", systemImage: "photo.on.rectangle.angled")
+                Label(L10n.text("默认外观"), systemImage: "photo.on.rectangle.angled")
             }
 
             Section {
-                Picker("划词后", selection: $model.captureMode) {
-                    Text("静默存入今日笔记").tag("daily")
-                    Text("弹出新窗口").tag("window")
+                Picker(L10n.text("标签材质"), selection: Binding(get: { earStyle }, set: { style in
+                    if EdgeTabs.shared.setEarStyle(style) { earStyle = style }
+                })) {
+                    ForEach(EdgeEarStyle.allCases, id: \.self) { style in
+                        Text(style.localizedTitle).tag(style)
+                    }
+                }
+                Text(L10n.text("材质会应用到侧边标签、收口耳和窥视卡。"))
+                    .font(.caption).foregroundStyle(.secondary)
+            } header: {
+                Label(L10n.text("侧边索引标签"), systemImage: "sidebar.right")
+            }
+
+            Section {
+                Picker(L10n.text("划词后"), selection: $model.captureMode) {
+                    Text(L10n.text("静默存入今日笔记")).tag("daily")
+                    Text(L10n.text("弹出新窗口")).tag("window")
                 }
                 .pickerStyle(.radioGroup)
                 Text(model.captureMode == "daily"
-                     ? "在原文选中文字后按 ⌥⌘E，摘录会存入今日笔记并显示提示。按 ⌥⌘T 查看，按 ⌥⌘G 整理归档。"
-                     : "在原文选中文字后按 ⌥⌘E，每条摘录会新建一篇笔记并打开独立窗口。")
+                     ? L10n.text("在原文选中文字后按 ⌥⌘E，摘录会存入今日笔记并显示提示。按 ⌥⌘T 查看，按 ⌥⌘G 整理归档。")
+                     : L10n.text("在原文选中文字后按 ⌥⌘E，每条摘录会新建一篇笔记并打开独立窗口。"))
                     .font(.caption).foregroundStyle(.secondary)
             } header: {
-                Label("划词捕获", systemImage: "scissors")
+                Label(L10n.text("划词捕获"), systemImage: "scissors")
             }
 
             Section {
                 Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 6) {
-                    shortcutRow("⌥⌘E", "划词捕获（存入今日笔记 / 弹窗）")
-                    if model.aiEnabled { shortcutRow("⌥⌘I", "划词问 AI") }
-                    shortcutRow("⌥⌘T", "打开今日笔记")
-                    shortcutRow("⌥⌘N", "新建笔记")
-                    shortcutRow("⌥⌘H", "显示 / 隐藏全部笔记")
-                    shortcutRow("⌥⌘R", "全部收起 / 展开")
-                    shortcutRow("⌥⌘L", "切换置顶层级")
+                    shortcutRow("⌥⌘E", L10n.text("划词捕获（存入今日笔记 / 弹窗）"))
+                    if model.aiEnabled { shortcutRow("⌥⌘I", L10n.text("划词问 AI")) }
+                    shortcutRow("⌥⌘T", L10n.text("打开今日笔记"))
+                    shortcutRow("⌥⌘N", L10n.text("新建笔记"))
+                    shortcutRow("⌥⌘H", L10n.text("显示 / 隐藏全部笔记"))
+                    shortcutRow("⌥⌘R", L10n.text("全部收起 / 展开"))
+                    shortcutRow("⌥⌘L", L10n.text("切换置顶层级"))
                 }
             } header: {
-                Label("快捷键", systemImage: "keyboard")
+                Label(L10n.text("快捷键"), systemImage: "keyboard")
             }
         }
         .formStyle(.grouped)
         .frame(width: 520, height: 860)
-        .onAppear { model.refreshLoginStatus() }
+        .onAppear {
+            model.refreshLoginStatus()
+            earStyle = EdgeTabs.shared.preferences?.earStyle ?? .tornPaper
+        }
+        .onReceive(NotificationCenter.default.publisher(for: EdgeTabs.earStyleDidChange)) { _ in
+            earStyle = EdgeTabs.shared.preferences?.earStyle ?? .tornPaper
+        }
+        .onChange(of: ballShortcut) { _, choice in FloatingBallShortcut.preference = choice }
         .onReceive(NotificationCenter.default.publisher(for: Settings.didChange)) { _ in
             model.refreshDefaultTypography()
             model.refreshNotesDirectory()
@@ -384,24 +422,43 @@ struct SettingsView: View {
         }
     }
 
+    private var generalSection: some View {
+        Section {
+            Picker(L10n.text("界面语言 / Language"), selection: $model.appLanguage) {
+                ForEach(AppLanguage.allCases, id: \.self) { language in
+                    Text(language.label).tag(language)
+                }
+            }
+            if model.appLanguage != L10n.launchPreference {
+                Text(L10n.text("重启悬页后，全部窗口、编辑器及系统右键菜单会使用所选语言。"))
+                    .font(.caption).foregroundStyle(.secondary)
+                Button(L10n.text("立即重启生效")) {
+                    (NSApp.delegate as? AppDelegate)?.restartForLanguageChange()
+                }
+            }
+        } header: {
+            Label(L10n.text("通用"), systemImage: "gearshape")
+        }
+    }
+
     private var aiSection: some View {
         Section {
-            Toggle("开启 AI 功能", isOn: $model.aiEnabled)
+            Toggle(L10n.text("开启 AI 功能"), isOn: $model.aiEnabled)
             if model.aiEnabled {
-                Picker("服务商预设", selection: Binding(get: { model.aiPreset }, set: model.applyAIPreset)) {
+                Picker(L10n.text("服务商预设"), selection: Binding(get: { model.aiPreset }, set: model.applyAIPreset)) {
                     ForEach(AIProviderPreset.allCases, id: \.self) { preset in
                         Text(preset.label).tag(preset)
                     }
                 }
-                TextField("接口地址", text: $model.aiBaseURL, prompt: Text("https://api.openai.com/v1"))
+                TextField(L10n.text("接口地址"), text: $model.aiBaseURL, prompt: Text("https://api.openai.com/v1"))
                     .accessibilityIdentifier("AIBaseURL")
-                LabeledContent("API Key") {
+                LabeledContent(L10n.text("API Key")) {
                     HStack(spacing: 6) {
                         Group {
                             if showAPIKey {
-                                TextField("API Key", text: $model.aiAPIKey, prompt: Text("本机 Ollama 可留空"))
+                                TextField(L10n.text("API Key"), text: $model.aiAPIKey, prompt: Text(L10n.text("本机 Ollama 可留空")))
                             } else {
-                                SecureField("API Key", text: $model.aiAPIKey, prompt: Text("本机 Ollama 可留空"))
+                                SecureField(L10n.text("API Key"), text: $model.aiAPIKey, prompt: Text(L10n.text("本机 Ollama 可留空")))
                             }
                         }
                         .labelsHidden()
@@ -412,30 +469,43 @@ struct SettingsView: View {
                             Image(systemName: showAPIKey ? "eye.slash" : "eye")
                         }
                         .buttonStyle(.borderless)
-                        .accessibilityLabel(showAPIKey ? "隐藏 API Key" : "显示 API Key")
-                        .help(showAPIKey ? "隐藏 API Key" : "显示 API Key")
+                        .accessibilityLabel(showAPIKey ? L10n.text("隐藏 API Key") : L10n.text("显示 API Key"))
+                        .help(showAPIKey ? L10n.text("隐藏 API Key") : L10n.text("显示 API Key"))
                     }
                 }
                 if let error = model.aiKeyError {
                     Label(error, systemImage: "exclamationmark.circle")
                         .font(.caption).foregroundStyle(.red)
                 }
-                TextField("模型名称", text: $model.aiModelName, prompt: Text("gpt-4o-mini"))
+                TextField(L10n.text("模型名称"), text: $model.aiModelName, prompt: Text("gpt-4o-mini"))
                     .accessibilityIdentifier("AIModelName")
-                TextField("识图模型（可选）", text: $model.aiVisionModelName, prompt: Text("留空时复用上方模型"))
+                TextField(L10n.text("识图模型（可选）"), text: $model.aiVisionModelName, prompt: Text(L10n.text("留空时复用上方模型")))
                     .accessibilityIdentifier("AIVisionModelName")
+                Picker(L10n.text("当前识图模型的图片上限"), selection: Binding(
+                    get: { model.aiVisionImageLimit }, set: model.setAIImageLimit
+                )) {
+                    Text(L10n.text("未确认或不支持")).tag(0)
+                    ForEach(1...AIClient.RequestLimits.maxImages, id: \.self) { count in
+                        Text(L10n.text("\(count) 张")).tag(count)
+                    }
+                }
+                .accessibilityIdentifier("AIVisionImageLimit")
+                Text(L10n.text("按服务商公布的当前识图模型能力设置。未确认时仅可选本地 OCR 文本。"))
+                    .font(.caption).foregroundStyle(.secondary)
                 HStack(spacing: 8) {
-                    Button("测试连接") { model.testAIConnection() }
+                    Button(L10n.text("测试连接")) { model.testAIConnection() }
                         .accessibilityIdentifier("AITestConnection")
                         .disabled(isTestingAIConnection)
                     aiTestStatus
                 }
+                Text(L10n.text("测试连接只向当前接口发送固定问题 “Reply with OK.”。"))
+                    .font(.caption).foregroundStyle(.secondary)
             } else {
-                Text("开启后可在钉图、划词、笔记编辑和今日整理中使用 AI 助手")
+                Text(L10n.text("开启后可在钉图、划词、笔记编辑和今日整理中使用 AI 助手"))
                     .font(.caption).foregroundStyle(.secondary)
             }
         } header: {
-            Label("AI 助手", systemImage: "sparkles")
+            Label(L10n.text("AI 助手"), systemImage: "sparkles")
         }
         .animation(.easeInOut(duration: 0.22), value: model.aiEnabled)
         .onChange(of: model.aiEnabled) { _, enabled in if !enabled { showAPIKey = false } }
@@ -454,9 +524,9 @@ struct SettingsView: View {
         case .testing:
             ProgressView()
                 .controlSize(.small)
-            Text("测试中…").foregroundStyle(.secondary)
+            Text(L10n.text("测试中…")).foregroundStyle(.secondary)
         case .success(let duration):
-            Label("连接成功（\(duration)ms）", systemImage: "checkmark")
+            Label(L10n.text("连接成功（\(duration)ms）"), systemImage: "checkmark")
                 .foregroundStyle(.green)
         case .failure(let error):
             Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red)
@@ -469,51 +539,20 @@ struct SettingsView: View {
                 .font(.callout)
                 .textSelection(.enabled)
             HStack {
-                Button("更改位置…") { SettingsWindowController.shared.chooseNotesDirectory() }
-                Button("恢复默认位置") { SettingsWindowController.shared.switchNotesDirectory(to: nil) }
+                Button(L10n.text("更改位置…")) { SettingsWindowController.shared.chooseNotesDirectory() }
+                Button(L10n.text("恢复默认位置")) { SettingsWindowController.shared.switchNotesDirectory(to: nil) }
                     .disabled(model.notesDirectory == NoteStore.defaultRoot)
             }
             .disabled(model.isChangingNotesDirectory)
             HStack {
-                Button("打开笔记文件夹") { NSWorkspace.shared.open(NoteStore.shared.root) }
-                Button("打开附件文件夹") { NSWorkspace.shared.open(NoteStore.shared.attachmentsDir) }
+                Button(L10n.text("打开笔记文件夹")) { NSWorkspace.shared.open(NoteStore.shared.root) }
+                Button(L10n.text("打开附件文件夹")) { NSWorkspace.shared.open(NoteStore.shared.attachmentsDir) }
             }
-            Text("可将目录选到 iCloud Drive 实现多端同步，或指向 Obsidian 库文件夹直接共库编辑。")
+            Text(L10n.text("可将目录选到 iCloud Drive 实现多端同步，或指向 Obsidian 库文件夹直接共库编辑。"))
                 .font(.caption).foregroundStyle(.secondary)
         } header: {
-            Label("存储位置", systemImage: "folder")
+            Label(L10n.text("存储位置"), systemImage: "folder")
         }
-    }
-
-    @ViewBuilder
-    private func backgroundCell(_ opt: BackgroundOption, selected: Bool,
-                                action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(spacing: 3) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.10))
-                    if let img = BackgroundCatalog.thumbnail(for: opt.key) {
-                        Image(nsImage: img).resizable().scaledToFill()
-                    } else {
-                        Image(systemName: "nosign").font(.system(size: 18))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-                .frame(width: 62, height: 82)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(selected ? Color.accentColor : Color.secondary.opacity(0.22),
-                                lineWidth: selected ? 2.5 : 1)
-                )
-                Text(opt.label)
-                    .font(.system(size: 9))
-                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
-                    .lineLimit(1).frame(width: 66)
-            }
-        }
-        .buttonStyle(.plain)
-        .help(opt.label)
     }
 
     private func shortcutRow(_ key: String, _ desc: String) -> some View {
@@ -534,18 +573,26 @@ final class SettingsWindowController {
     private var window: NSWindow?
     private let model = SettingsModel()
 
+    func showAppearanceDefaults() {
+        guard let anchor = window?.contentView else { return }
+        let point = NSPoint(x: anchor.bounds.midX, y: anchor.bounds.midY)
+        NoteActionRouter.shared.showAppearanceDefaults(anchor: anchor,
+            rect: NSRect(origin: point, size: NSSize(width: 1, height: 1)))
+    }
+
     func chooseNotesDirectory() {
-        guard let window else { return }
+        guard let generation = MeetingPrivacyShield.presentationGeneration, let window else { return }
         let panel = NSOpenPanel()
-        panel.title = "选择笔记存储位置"
-        panel.prompt = "选择"
+        panel.title = L10n.text("选择笔记存储位置")
+        panel.prompt = L10n.text("选择")
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
         panel.allowsMultipleSelection = false
         panel.directoryURL = NoteStore.shared.root
         panel.beginSheetModal(for: window) { [weak self] response in
-            guard response == .OK, let target = panel.url else { return }
+            guard MeetingPrivacyShield.presentationGeneration == generation,
+                  response == .OK, let target = panel.url else { return }
             self?.switchNotesDirectory(to: target)
         }
     }
@@ -555,14 +602,15 @@ final class SettingsWindowController {
             guard case .failure(let error) = result, let window = self?.window else { return }
             let alert = NSAlert()
             alert.alertStyle = .warning
-            alert.messageText = "无法更改笔记存储位置"
+            alert.messageText = L10n.text("无法更改笔记存储位置")
             alert.informativeText = error.localizedDescription
-            alert.addButton(withTitle: "好")
-            alert.beginSheetModal(for: window)
+            alert.addButton(withTitle: L10n.text("好"))
+            alert.beginMeetingSensitiveSheet(for: window)
         }
     }
 
     func show() {
+        guard MeetingPrivacyShield.allowsSensitivePresentation else { return }
         if let w = window {
             w.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -570,8 +618,8 @@ final class SettingsWindowController {
         }
 
         let hosting = NSHostingController(rootView: SettingsView(model: model))
-        let w = NSWindow(contentViewController: hosting)
-        w.title = "悬浮笔记 · 设置"
+        let w = MeetingSensitiveWindow(contentViewController: hosting)
+        w.title = L10n.text("悬页 · 设置")
         w.styleMask = [.titled, .closable, .miniaturizable]
         w.isReleasedWhenClosed = false
         w.center()
@@ -580,5 +628,70 @@ final class SettingsWindowController {
 
         w.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+private struct FloatingBallShortcutRecorder: NSViewRepresentable {
+    @Binding var value: FloatingBallShortcut?
+
+    func makeNSView(context: Context) -> FloatingBallShortcutField {
+        FloatingBallShortcutField()
+    }
+
+    func updateNSView(_ field: FloatingBallShortcutField, context: Context) {
+        field.configure(value) { value = $0 }
+    }
+}
+
+final class FloatingBallShortcutField: NSButton {
+    private var selected: FloatingBallShortcut?
+    private var onChange: ((FloatingBallShortcut) -> Void)?
+    private(set) var isRecording = false
+
+    init() {
+        super.init(frame: .zero)
+        bezelStyle = .rounded
+        target = self
+        action = #selector(beginRecording)
+        setAccessibilityLabel(L10n.text("录入悬浮球全局快捷键"))
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var acceptsFirstResponder: Bool { true }
+
+    func configure(_ value: FloatingBallShortcut?, onChange: @escaping (FloatingBallShortcut) -> Void) {
+        selected = value
+        self.onChange = onChange
+        if !isRecording { showSelection() }
+    }
+
+    @objc private func beginRecording() {
+        guard window?.makeFirstResponder(self) == true else { return }
+        isRecording = true
+        title = L10n.text("按下快捷键…")
+    }
+
+    override func resignFirstResponder() -> Bool {
+        showSelection()
+        return super.resignFirstResponder()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard isRecording else { super.keyDown(with: event); return }
+        if event.keyCode == 53 {
+            showSelection()
+        } else if let shortcut = FloatingBallShortcut(event: event) {
+            selected = shortcut
+            onChange?(shortcut)
+            showSelection()
+        } else {
+            title = FloatingBallShortcut.isLocalToggle(event) ? L10n.text("⌥⌘B 仅用于应用内") : L10n.text("请选择带修饰键的组合")
+        }
+    }
+
+    private func showSelection() {
+        isRecording = false
+        title = selected.map { L10n.text("\($0.label) · 更改") } ?? L10n.text("录入快捷键…")
     }
 }

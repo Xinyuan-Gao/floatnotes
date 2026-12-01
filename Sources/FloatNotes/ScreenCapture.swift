@@ -1,15 +1,8 @@
 import AppKit
 import ScreenCaptureKit
 
-/// 屏幕截取。
-///
-/// 用 ScreenCaptureKit 的 `captureImage(in:)`（macOS 15.2+）——
-/// 它直接吃「屏幕空间的一个矩形」，跨显示器通吃，一次调用出图，
-/// 不用像 `SCStream` 那样配流。老的 `CGWindowListCreateImage` 在新 SDK 里
-/// 已经标为 unavailable，用不了。
-///
-/// **坐标系**：入参是屏幕点坐标，原点是主屏左上角、y 向下（CG 惯例）。
-/// 出图是显示器物理像素，Retina 上会是 2 倍尺寸。
+/// One display per capture. The selected Cocoa frame is converted to display-local
+/// ScreenCaptureKit points and evaluated with the original display's pixel scale.
 enum ScreenCapture {
 
     // MARK: - 权限
@@ -64,92 +57,135 @@ enum ScreenCapture {
 
     // MARK: - 截取
 
-    /// 截取屏幕上的一个矩形（屏幕点坐标，左上原点）。
-    ///
-    /// 用 `SCContentFilter` + `SCStreamConfiguration` 这条路，
-    /// 它从 macOS 14.0 就有；更省事的 `SCScreenshotManager.captureImage(in:)`
-    /// 要 15.2+，为了保住 14 的兼容性没用它。
-    static func capture(rect: CGRect, completion: @escaping (CGImage?) -> Void) {
-        guard rect.width >= 1, rect.height >= 1 else { completion(nil); return }
-        Task {
-            let image = await captureAsync(rect: rect)
-            await MainActor.run { completion(image) }
+    enum Failure: Error, Equatable {
+        case permissionDenied
+        case displayUnavailable
+        case displayChanged
+        case emptyFrame
+        case blackFrame
+        case captureFailed
+        case protected
+
+        var heading: String {
+            switch self {
+            case .permissionDenied: return "屏幕录制未授权"
+            case .displayUnavailable, .displayChanged: return "起始屏幕已变化"
+            case .emptyFrame: return "截图未返回内容"
+            case .blackFrame: return "截图为黑屏"
+            case .captureFailed: return "截图服务未能完成捕获"
+            case .protected: return "会议保护已开启"
+            }
+        }
+
+        var detail: String {
+            switch self {
+            case .permissionDenied: return "可在系统设置授权后重截，也可使用已有钉图或导入图片。"
+            case .displayUnavailable, .displayChanged: return "请在当前显示器重新框选，或选择已有图片。"
+            case .emptyFrame, .blackFrame: return "请换一块可见区域重截，或选择已有图片。"
+            case .captureFailed: return "可重试当前捕获流程，或使用已有钉图及本地图片。"
+            case .protected: return "结束提词保护后再截图。"
+            }
         }
     }
 
-    private static func captureAsync(rect: CGRect) async -> CGImage? {
+    static func currentDisplays() -> [CaptureDisplay] {
+        var result: [CaptureDisplay] = []
+        for screen in NSScreen.screens {
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+                  !result.contains(where: { $0.id == number.uint32Value || $0.frame == screen.frame }) else {
+                continue
+            }
+            result.append(CaptureDisplay(id: number.uint32Value, frame: screen.frame, scale: screen.backingScaleFactor))
+        }
+        return result
+    }
+
+    @MainActor
+    static func capture(selection: CaptureSelection, consentGeneration: UInt64,
+                        completion: @escaping (Result<CGImage, Failure>) -> Void) {
+        Task { @MainActor in
+            let result = await captureSelected(selection, consentGeneration: consentGeneration)
+            completion(result)
+        }
+    }
+
+    @MainActor
+    private static func captureSelected(_ selection: CaptureSelection, consentGeneration: UInt64) async
+        -> Result<CGImage, Failure> {
+        guard MeetingPrivacyShield.presentationGeneration == consentGeneration else { return .failure(.protected) }
+        guard hasPermission else { return .failure(.permissionDenied) }
+        guard selection.isCurrent(among: currentDisplays()) else { return .failure(.displayChanged) }
         do {
-            let content = try await SCShareableContent.excludingDesktopWindows(
-                false, onScreenWindowsOnly: true
-            )
-            guard let display = content.displays.first(where: {
-                $0.frame.contains(CGPoint(x: rect.midX, y: rect.midY))
-            }) ?? content.displays.first else {
-                NSLog("[ScreenCapture] 找不到对应显示器")
-                return nil
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard MeetingPrivacyShield.presentationGeneration == consentGeneration else { return .failure(.protected) }
+            guard selection.isCurrent(among: currentDisplays()) else { return .failure(.displayChanged) }
+            guard let display = content.displays.first(where: { $0.displayID == selection.display.id }) else {
+                return .failure(.displayUnavailable)
+            }
+            guard display.frame.size == selection.display.frame.size else { return .failure(.displayChanged) }
+
+            let privateWindowIDs: Set<CGWindowID> = Settings.shared.hideInScreenShare ? Set(NSApp.windows.compactMap { window in
+                guard window.sharingType == .none, window.windowNumber > 0 else { return nil }
+                return CGWindowID(window.windowNumber)
+            }) : []
+            let excluded = content.windows.filter { privateWindowIDs.contains($0.windowID) }
+            let filter = SCContentFilter(display: display, excludingWindows: excluded)
+            guard abs(CGFloat(filter.pointPixelScale) - selection.display.scale) < 0.01 else {
+                return .failure(.displayChanged)
             }
 
-            // sourceRect 是「相对于该显示器左上角」的点坐标
-            let local = CGRect(x: rect.minX - display.frame.minX,
-                               y: rect.minY - display.frame.minY,
-                               width: rect.width,
-                               height: rect.height)
-
-            let scale = backingScale(forDisplayID: display.displayID)
             let config = SCStreamConfiguration()
-            config.sourceRect = local
-            config.width = max(1, Int(rect.width * scale))
-            config.height = max(1, Int(rect.height * scale))
+            config.sourceRect = selection.sourceRect
+            config.width = selection.pixelWidth
+            config.height = selection.pixelHeight
             config.showsCursor = false
             config.captureResolution = .best
             config.scalesToFit = false
 
-            // 只为本应用的截图明确过滤；第三方录屏使用自己的内容过滤器。
-            let privateWindowIDs: Set<CGWindowID> = await MainActor.run {
-                guard Settings.shared.hideInScreenShare else { return [] }
-                return Set(NSApp.windows.compactMap { window in
-                    guard window.sharingType == .none, window.windowNumber > 0 else { return nil }
-                    return CGWindowID(window.windowNumber)
-                })
-            }
-            let excluded = content.windows.filter { privateWindowIDs.contains($0.windowID) }
-            let filter = SCContentFilter(display: display, excludingWindows: excluded)
-            return await withCheckedContinuation { cont in
-                SCScreenshotManager.captureImage(
-                    contentFilter: filter, configuration: config
-                ) { image, error in
-                    if let error {
-                        NSLog("[ScreenCapture] 截取失败: \(error.localizedDescription)")
-                    }
-                    cont.resume(returning: image)
+            let image = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<CGImage?, Error>) in
+                SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { image, error in
+                    if let error { continuation.resume(throwing: error) }
+                    else { continuation.resume(returning: image) }
                 }
             }
-        } catch {
-            NSLog("[ScreenCapture] 准备截取失败: \(error.localizedDescription)")
-            return nil
-        }
-    }
-
-    /// 把 CGDirectDisplayID 映射回 NSScreen，拿它的 Retina 倍率
-    private static func backingScale(forDisplayID id: CGDirectDisplayID) -> CGFloat {
-        for screen in NSScreen.screens {
-            if let num = screen.deviceDescription[
-                NSDeviceDescriptionKey("NSScreenNumber")
-            ] as? NSNumber, num.uint32Value == id {
-                return screen.backingScaleFactor
+            guard MeetingPrivacyShield.presentationGeneration == consentGeneration else { return .failure(.protected) }
+            guard selection.isCurrent(among: currentDisplays()) else { return .failure(.displayChanged) }
+            guard let image, image.width > 0, image.height > 0 else { return .failure(.emptyFrame) }
+            guard image.width == selection.pixelWidth && image.height == selection.pixelHeight else {
+                return .failure(.displayChanged)
             }
+            let appearance = await Task.detached(priority: .userInitiated) { CaptureFrameInspection.classify(image) }.value
+            guard MeetingPrivacyShield.presentationGeneration == consentGeneration else { return .failure(.protected) }
+            guard selection.isCurrent(among: currentDisplays()) else { return .failure(.displayChanged) }
+            switch appearance {
+            case .usable: return .success(image)
+            case .empty: return .failure(.emptyFrame)
+            case .black: return .failure(.blackFrame)
+            }
+        } catch {
+            guard MeetingPrivacyShield.presentationGeneration == consentGeneration else { return .failure(.protected) }
+            return .failure(hasPermission ? .captureFailed : .permissionDenied)
         }
-        return NSScreen.main?.backingScaleFactor ?? 2
     }
 
-    /// 把 Cocoa 全局坐标（左下原点）的矩形换算成屏幕点坐标（左上原点）
+    /// Existing probes supply global Quartz coordinates. They still resolve one
+    /// exact display and use the same validation and capture path as the app.
+    @MainActor
+    static func capture(rect: CGRect, completion: @escaping (CGImage?) -> Void) {
+        let cocoa = CGRect(x: rect.minX, y: (NSScreen.screens.first?.frame.maxY ?? 0) - rect.maxY,
+                           width: rect.width, height: rect.height)
+        guard let consent = MeetingPrivacyShield.presentationGeneration,
+              let display = CaptureDisplay.starting(at: .init(x: cocoa.midX, y: cocoa.midY), among: currentDisplays()),
+              let selection = CaptureSelection(display: display, cocoaRect: cocoa) else {
+            completion(nil)
+            return
+        }
+        capture(selection: selection, consentGeneration: consent) { completion(try? $0.get()) }
+    }
+
     static func screenPointRect(fromCocoa rect: NSRect) -> CGRect {
-        // CG 的原点在主屏左上角。Cocoa 的主屏 frame 是 {{0,0},{w,h}}（左下原点）。
         let mainMaxY = NSScreen.screens.first?.frame.maxY ?? 0
-        return CGRect(x: rect.origin.x,
-                      y: mainMaxY - rect.origin.y - rect.height,
-                      width: rect.width,
-                      height: rect.height)
+        return CGRect(x: rect.minX, y: mainMaxY - rect.maxY, width: rect.width, height: rect.height)
     }
 
     /// 把截图放进剪贴板。
@@ -176,5 +212,115 @@ enum ScreenCapture {
         }
         guard wrote else { return }
         pb.writeObjects([item])
+    }
+}
+
+/// A recoverable capture failure stays above the source app without activating
+/// FloatNotes. Import and authorization are separate explicit actions.
+@MainActor
+final class CaptureRecoveryPanel: MeetingSensitivePanel {
+    private static var current: CaptureRecoveryPanel?
+
+    private enum Action: Int, CaseIterable {
+        case retry, reuse, importImage, authorize, dismiss
+
+        var title: String {
+            switch self {
+            case .retry: return "重截"
+            case .reuse: return "复用已有钉图"
+            case .importImage: return "导入本地图片…"
+            case .authorize: return "授权…"
+            case .dismiss: return "关闭"
+            }
+        }
+    }
+
+    private let generation: UInt64
+    private let actions: [Action: () -> Void]
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    static func show(_ failure: ScreenCapture.Failure, canReuse: Bool,
+                     retry: @escaping () -> Void, reuse: @escaping () -> Void,
+                     importImage: @escaping () -> Void, authorize: @escaping () -> Void) {
+        guard let generation = MeetingPrivacyShield.presentationGeneration,
+              failure != .protected else { return }
+        dismiss()
+        let actions: [Action: () -> Void] = [.retry: retry, .reuse: reuse, .importImage: importImage,
+                                               .authorize: authorize]
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
+            ?? NSScreen.main else { return }
+        let panel = CaptureRecoveryPanel(failure: failure, canReuse: canReuse,
+                                         generation: generation, actions: actions)
+        let available = screen.visibleFrame
+        let size = panel.frame.size
+        panel.setFrameOrigin(NSPoint(x: available.midX - size.width / 2, y: available.minY + 48))
+        current = panel
+        panel.orderFrontRegardless()
+    }
+
+    static func dismiss() {
+        current?.orderOut(nil)
+        current = nil
+    }
+
+    private init(failure: ScreenCapture.Failure, canReuse: Bool, generation: UInt64,
+                 actions: [Action: () -> Void]) {
+        self.generation = generation
+        self.actions = actions
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 504, height: 156),
+                   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        isReleasedWhenClosed = false
+        isFloatingPanel = true
+        level = .floating
+        animationBehavior = .none
+        backgroundColor = .windowBackgroundColor
+        hasShadow = true
+        title = "悬页截图"
+        setAccessibilityLabel("截图恢复")
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        sharingType = Settings.shared.windowSharingType
+
+        let heading = NSTextField(labelWithString: failure.heading)
+        heading.font = .systemFont(ofSize: 15, weight: .semibold)
+        let detail = NSTextField(wrappingLabelWithString: failure.detail)
+        detail.textColor = .secondaryLabelColor
+        var options: [Action] = [.retry, .reuse, .importImage]
+        if failure == .permissionDenied { options.append(.authorize) }
+        options.append(.dismiss)
+        let buttons = options.map { action in
+            let button = NSButton(title: action.title, target: self, action: #selector(choose(_:)))
+            button.tag = action.rawValue
+            button.isEnabled = action != .reuse || canReuse
+            return button
+        }
+        let buttonsRow = NSStackView(views: buttons)
+        buttonsRow.orientation = .horizontal
+        buttonsRow.spacing = 6
+        let group = NSStackView(views: [heading, detail, buttonsRow])
+        group.orientation = .vertical
+        group.alignment = .leading
+        group.spacing = 11
+        group.translatesAutoresizingMaskIntoConstraints = false
+        let base = NSView(frame: NSRect(origin: .zero, size: contentRect(forFrameRect: frame).size))
+        base.addSubview(group)
+        contentView = base
+        NSLayoutConstraint.activate([
+            group.topAnchor.constraint(equalTo: base.topAnchor, constant: 18),
+            group.leadingAnchor.constraint(equalTo: base.leadingAnchor, constant: 18),
+            group.trailingAnchor.constraint(equalTo: base.trailingAnchor, constant: -18),
+            group.bottomAnchor.constraint(lessThanOrEqualTo: base.bottomAnchor, constant: -16)
+        ])
+    }
+
+    override func cancelOperation(_ sender: Any?) { Self.dismiss() }
+
+    @objc private func choose(_ sender: NSButton) {
+        guard let choice = Action(rawValue: sender.tag), Self.current === self,
+              MeetingPrivacyShield.presentationGeneration == generation else { return }
+        let handler = actions[choice]
+        Self.dismiss()
+        handler?()
     }
 }

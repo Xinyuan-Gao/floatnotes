@@ -20,17 +20,17 @@ enum PanelLevel: String, CaseIterable {
 }
 
 /// 笔记窗口支持单窗置顶、跨 Space，点击时不激活本 App。
-final class NotePanel: NSPanel {
+final class NotePanel: MeetingSensitivePanel {
 
     enum AICommand: Int, CaseIterable {
         case summary, outline, checklist, question
 
         var title: String {
             switch self {
-            case .summary: return "生成全文摘要"
-            case .outline: return "整理结构大纲"
-            case .checklist: return "提取行动待办"
-            case .question: return "针对这篇笔记提问…"
+            case .summary: return L10n.text("生成全文摘要")
+            case .outline: return L10n.text("整理结构大纲")
+            case .checklist: return L10n.text("提取行动待办")
+            case .question: return L10n.text("针对这篇笔记提问…")
             }
         }
 
@@ -46,11 +46,15 @@ final class NotePanel: NSPanel {
 
     // 必须为 true，否则无法输入文字
     override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { true }
+    override var canBecomeMain: Bool { !isInEdgePage }
 
+    private(set) var isInEdgePage = false
+    private(set) var hasEdgeTab = false
     private(set) var noteID: String
+    var noteAppearanceIdentity: NoteAppearanceIdentity?
     private let header = NoteHeaderView(frame: .zero)
     private(set) var editorView: WebEditorView?
+    private var renderedNoteAppearance: ResolvedNoteAppearance?
     private(set) var isFormatBarOpen = false
     var onAIRequest: ((AICommand, NSRect) -> Void)?
     var onRenameRequest: (() -> Void)?
@@ -81,6 +85,7 @@ final class NotePanel: NSPanel {
         title = noteID
         titleVisibility = .hidden
         titlebarAppearsTransparent = true
+        isMovable = false
         isMovableByWindowBackground = false
         isReleasedWhenClosed = false
         minSize = Self.expandedMinimum
@@ -108,11 +113,12 @@ final class NotePanel: NSPanel {
         content.addSubview(editor, positioned: .below, relativeTo: header)
         initialFirstResponder = editor.webView
         editor.setFormatBarVisible(isFormatBarOpen && !isCollapsed)
+        if let renderedNoteAppearance { editor.renderNoteAppearance(renderedNoteAppearance) }
     }
 
     func updateNoteID(_ id: String) {
         noteID = id
-        title = id
+        MeetingPrivacyShield.shared.updateSensitiveTitle(id, for: self)
         header.updateTitle(id)
     }
 
@@ -127,32 +133,100 @@ final class NotePanel: NSPanel {
 
     func updateAIControls() { header.updateAIControls() }
 
+    func setHasEdgeTab(_ enabled: Bool) {
+        guard enabled != hasEdgeTab else { return }
+        hasEdgeTab = enabled
+        header.updateControls()
+    }
+
+    func setEdgePage(_ enabled: Bool) {
+        guard enabled != isInEdgePage else { return }
+        isInEdgePage = enabled
+        setPinnedOnTop(isPinnedOnTop)
+        if enabled {
+            applyFloating(level: .floating)
+            // Prevent an old raised floating level from covering macOS edge surfaces.
+            becomesKeyOnlyIfNeeded = true
+        }
+        header.updateControls()
+    }
+
+    func applyHeaderCollapseAction() {
+        if isInEdgePage, EdgeTabs.shared.closeSidePage(self) { return }
+        if hasEdgeTab, EdgeTabs.shared.reattach(self) { return }
+        toggleCollapse()
+    }
+
     override func sendEvent(_ event: NSEvent) {
+        guard MeetingPrivacyShield.allowsSensitivePresentation else { return }
+        let contextClick = event.type == .rightMouseDown
+            || (event.type == .leftMouseDown && event.modifierFlags.contains(.control))
+        if contextClick {
+            let headerPoint = header.convert(event.locationInWindow, from: nil)
+            if header.bounds.contains(headerPoint),
+               showNoteActions(at: NSRect(origin: headerPoint, size: NSSize(width: 1, height: 1)),
+                               in: header, event: event) { return }
+            if !isCollapsed, let editorView, let webView = editorView.webView {
+                let point = webView.convert(event.locationInWindow, from: nil)
+                if editorView.canBeginBlankDrag(at: point),
+                   showNoteActions(at: NSRect(origin: point, size: NSSize(width: 1, height: 1)),
+                                   in: webView, event: event) { return }
+            }
+        }
         if event.type == .keyDown, event.keyCode == 53,
-           event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
-           editorView?.dismissFormatMenuIfOpen() == true {
-            return
+           event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty {
+            if editorView?.dismissFormatMenuIfOpen() == true { return }
+            if isInEdgePage, isKeyWindow,
+               (firstResponder as? NSTextInputClient)?.hasMarkedText() != true,
+               EdgeTabs.shared.closeSidePage(self) { return }
+        }
+        if isInEdgePage, !isKeyWindow, event.type == .leftMouseDown, !contextClick,
+           let editorView, editorView.bounds.contains(editorView.convert(event.locationInWindow, from: nil)) {
+            makeKey()
         }
         super.sendEvent(event)
+    }
+
+    @discardableResult
+    func showNoteActions(at rect: NSRect, in anchor: NSView, event: NSEvent? = nil) -> Bool {
+        guard MeetingPrivacyShield.allowsSensitivePresentation, let identity = noteAppearanceIdentity else { return false }
+        let menu = NoteActionRouter.shared.menu(for: identity, title: noteID, source: .panel,
+                                                anchor: anchor, rect: rect)
+        if let event {
+            NSMenu.popUpContextMenu(menu, with: event, for: anchor)
+        } else {
+            menu.popUp(positioning: nil, at: NSPoint(x: rect.minX, y: rect.minY), in: anchor)
+        }
+        return true
     }
 
     override func cancelOperation(_ sender: Any?) {
         if editorView?.dismissFormatMenuIfOpen() != true { super.cancelOperation(sender) }
     }
 
-    func updateHeaderAppearance(theme: String, isDarkBackground: Bool?) {
-        if let isDarkBackground {
-            header.appearance = NSAppearance(named: isDarkBackground ? .darkAqua : .aqua)
-        } else if theme == "light" || theme == "dark" {
-            header.appearance = NSAppearance(named: theme == "dark" ? .darkAqua : .aqua)
-        } else {
-            header.appearance = nil
+    @discardableResult
+    func renderNoteAppearance(_ resolved: ResolvedNoteAppearance) -> Bool {
+        let previous = renderedNoteAppearance
+        guard resolved != previous else { return false }
+        renderedNoteAppearance = resolved
+        if previous == nil {
+            // The window and its controls stay at full alpha. Only the paper behind the editor can fade.
+            isOpaque = false
+            backgroundColor = .clear
         }
+        if previous?.theme != resolved.theme {
+            appearance = NSAppearance(named: resolved.isDark ? .darkAqua : .aqua)
+        }
+        if previous?.paperColorHex != resolved.paperColorHex {
+            header.paperColor = resolved.paperColor
+        }
+        editorView?.renderNoteAppearance(resolved)
+        return true
     }
 
     /// 置顶行为集中在这里，方便 M0 阶段逐项验证 / 调整
     func applyFloating(level: PanelLevel) {
-        self.level = level.level
+        self.level = isInEdgePage ? .floating : level.level
         collectionBehavior = [
             .canJoinAllSpaces,      // 所有桌面都出现
             .fullScreenAuxiliary,   // ★ 能浮在别的 App 的全屏 Space 之上
@@ -160,7 +234,7 @@ final class NotePanel: NSPanel {
         ]
         isFloatingPanel = true
         hidesOnDeactivate = false   // ★ 切走 App 不消失
-        becomesKeyOnlyIfNeeded = false
+        becomesKeyOnlyIfNeeded = isInEdgePage
     }
 
     /// 折叠时保留展开尺寸，若移动了细栏则沿用其当前左上角。
@@ -177,6 +251,7 @@ final class NotePanel: NSPanel {
     /// 设置收起状态（幂等，可重复调用）
     func setCollapsed(_ collapsed: Bool) {
         guard collapsed != isCollapsed else { return }
+        NoteWindowManager.shared.cancelFrameInteraction(for: self)
 
         if collapsed {
             let expanded = frame
@@ -206,22 +281,18 @@ final class NotePanel: NSPanel {
 
     func toggleCollapse() { setCollapsed(!isCollapsed) }
 
-    /// 每笔记独立透明度（像 Stickies 的 Translucent）
-    func applyAppearance(opacity: Double) {
-        alphaValue = CGFloat(min(max(opacity, 0.35), 1.0))
-    }
-
     /// 每笔记独立置顶开关：关掉后就是普通窗口，会被别的窗口遮挡
     private(set) var isPinnedOnTop = true
 
     func setPinnedOnTop(_ pinned: Bool) {
         isPinnedOnTop = pinned
-        if pinned {
+        if pinned || isInEdgePage {
             applyFloating(level: Settings.shared.panelLevel)
         } else {
             level = .normal
             collectionBehavior = [.fullScreenAuxiliary]
             isFloatingPanel = false
+            becomesKeyOnlyIfNeeded = false
         }
         header.updateControls()
     }
@@ -234,8 +305,7 @@ private final class NoteHeaderView: NSView {
     private let formatBarButton = FormatBarButton()
     private let pinButton = NoteHeaderButton()
     private let collapseButton = NoteHeaderButton()
-    private var dragOrigin: (pointer: NSPoint, window: NSPoint)?
-    private var didDrag = false
+    private let actionsButton = NoteHeaderButton()
 
     func configure(for panel: NotePanel) {
         self.panel = panel
@@ -248,20 +318,25 @@ private final class NoteHeaderView: NSView {
         aiButton.target = self
         aiButton.action = #selector(showNoteAI(_:))
         aiButton.refusesFirstResponder = true
-        aiButton.setSymbol("sparkles", label: "全文 AI 助手", pointSize: 12)
+        aiButton.setSymbol("sparkles", label: L10n.text("全文 AI 助手"), pointSize: 12)
         aiButton.setAccessibilityIdentifier("NoteFullAI")
         aiButton.contentTintColor = .controlAccentColor
         formatBarButton.target = self
         formatBarButton.action = #selector(toggleFormatBar)
         formatBarButton.setButtonType(.toggle)
         formatBarButton.refusesFirstResponder = true
-        formatBarButton.setSymbol("textformat", label: "字样与格式栏", pointSize: 13)
+        formatBarButton.setSymbol("textformat", label: L10n.text("字样与格式栏"), pointSize: 13)
         pinButton.target = self
         pinButton.action = #selector(togglePin)
         pinButton.setButtonType(.toggle)
         collapseButton.target = self
         collapseButton.action = #selector(toggleCollapse)
-        for button in [aiButton, formatBarButton, pinButton, collapseButton] {
+        actionsButton.target = self
+        actionsButton.action = #selector(showActions(_:))
+        actionsButton.refusesFirstResponder = true
+        actionsButton.setSymbol("ellipsis", label: L10n.text("笔记操作"))
+        actionsButton.setAccessibilityIdentifier("NoteActions")
+        for button in [aiButton, formatBarButton, pinButton, actionsButton, collapseButton] {
             button.isBordered = false
             button.imagePosition = .imageOnly
             addSubview(button)
@@ -271,7 +346,7 @@ private final class NoteHeaderView: NSView {
 
     func updateTitle(_ title: String) {
         titleLabel.stringValue = title
-        titleLabel.toolTip = "\(title)\n双击重命名"
+        titleLabel.toolTip = L10n.text("\(title)\n双击重命名")
         needsLayout = true
     }
 
@@ -284,11 +359,16 @@ private final class NoteHeaderView: NSView {
         formatBarButton.isEnabled = !collapsed
         formatBarButton.updateTint()
         formatBarButton.needsDisplay = true
-        pinButton.setSymbol(pinned ? "pin.fill" : "pin", label: pinned ? "取消置顶" : "置顶")
+        pinButton.isHidden = panel.isInEdgePage
+        pinButton.setSymbol(pinned ? "pin.fill" : "pin", label: pinned ? L10n.text("取消置顶") : L10n.text("置顶"))
         pinButton.state = pinned ? .on : .off
         pinButton.contentTintColor = pinned ? .controlAccentColor : .secondaryLabelColor
-        collapseButton.setSymbol(collapsed ? "chevron.down" : "chevron.up",
-                                 label: collapsed ? "展开笔记" : "收起笔记")
+        if panel.hasEdgeTab || panel.isInEdgePage {
+            collapseButton.setSymbol("arrow.right.to.line", label: L10n.text("贴回侧边"))
+        } else {
+            collapseButton.setSymbol(collapsed ? "chevron.down" : "chevron.up",
+                                     label: collapsed ? L10n.text("展开笔记") : L10n.text("收起笔记"))
+        }
         collapseButton.contentTintColor = .secondaryLabelColor
     }
 
@@ -307,7 +387,8 @@ private final class NoteHeaderView: NSView {
         let y = (bounds.height - height) / 2
         collapseButton.frame = NSRect(x: bounds.width - trailing - buttonWidth, y: y,
                                       width: buttonWidth, height: height)
-        pinButton.frame = collapseButton.frame.offsetBy(dx: -buttonWidth, dy: 0)
+        actionsButton.frame = collapseButton.frame.offsetBy(dx: -buttonWidth, dy: 0)
+        pinButton.frame = actionsButton.frame.offsetBy(dx: -buttonWidth, dy: 0)
         let formatWidth: CGFloat = 32
         formatBarButton.frame = NSRect(x: pinButton.frame.minX - formatWidth - 2, y: y,
                                        width: formatWidth, height: height)
@@ -320,8 +401,12 @@ private final class NoteHeaderView: NSView {
                                   width: titleWidth, height: 16)
     }
 
+    var paperColor: NSColor = .windowBackgroundColor {
+        didSet { needsDisplay = true }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.windowBackgroundColor.setFill()
+        paperColor.setFill()
         bounds.fill()
         NSColor.separatorColor.setFill()
         NSRect(x: 0, y: 0, width: bounds.width,
@@ -337,8 +422,6 @@ private final class NoteHeaderView: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func mouseDown(with event: NSEvent) {
-        dragOrigin = nil
-        didDrag = false
         guard let panel else { return }
         if event.clickCount == 2 {
             if titleLabel.frame.contains(convert(event.locationInWindow, from: nil)),
@@ -347,39 +430,9 @@ private final class NoteHeaderView: NSView {
             } else {
                 panel.toggleCollapse()
             }
-        } else {
-            dragOrigin = (panel.convertPoint(toScreen: event.locationInWindow), panel.frame.origin)
+        } else if event.clickCount == 1 {
+            NoteWindowManager.shared.beginFrameMove(panel, source: .titlebar, at: NSEvent.mouseLocation)
         }
-    }
-
-    override func mouseDragged(with event: NSEvent) {
-        guard let panel, let origin = dragOrigin else { return }
-        let pointer = panel.convertPoint(toScreen: event.locationInWindow)
-        let dx = pointer.x - origin.pointer.x
-        let dy = pointer.y - origin.pointer.y
-        guard didDrag || abs(dx) > 3 || abs(dy) > 3 else { return }
-        didDrag = true
-        panel.setFrameOrigin(NSPoint(x: origin.window.x + dx, y: origin.window.y + dy))
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        defer {
-            dragOrigin = nil
-            didDrag = false
-        }
-        guard didDrag, let panel else { return }
-        let pointer = panel.convertPoint(toScreen: event.locationInWindow)
-        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) })
-                ?? panel.screen ?? NSScreen.main else { return }
-        let available = screen.visibleFrame
-        let frame = panel.frame
-        // 保留足够可抓取的顶栏，允许大窗超出屏幕边界。
-        let visibleWidth = min(frame.width, 120)
-        let x = min(max(frame.minX, available.minX + visibleWidth - frame.width),
-                    available.maxX - visibleWidth)
-        let top = min(max(frame.maxY, available.minY + NotePanel.collapsedHeight),
-                      available.maxY)
-        panel.setFrameOrigin(NSPoint(x: x, y: top - frame.height))
     }
 
     @objc private func togglePin() {
@@ -387,9 +440,13 @@ private final class NoteHeaderView: NSView {
         panel.setPinnedOnTop(!panel.isPinnedOnTop)
     }
 
-    @objc private func toggleCollapse() { panel?.toggleCollapse() }
+    @objc private func toggleCollapse() { panel?.applyHeaderCollapseAction() }
 
     @objc private func toggleFormatBar() { panel?.toggleFormatBar() }
+
+    @objc private func showActions(_ sender: NSButton) {
+        panel?.showNoteActions(at: sender.bounds, in: sender)
+    }
 
     @objc private func showNoteAI(_ sender: NSButton) {
         guard let panel, !panel.isCollapsed, Settings.shared.aiEnabled else { return }
@@ -479,7 +536,7 @@ private final class FormatBarButton: NoteHeaderButton {
 }
 
 /// 悬浮球：屏幕上那个"按钮"。无边框、置顶、可拖动、点击弹菜单。
-final class FloatingBallPanel: NSPanel {
+final class FloatingBallPanel: MeetingSensitivePanel {
     override var canBecomeKey: Bool { false }   // 悬浮球不需要键盘
     override var canBecomeMain: Bool { false }
 
@@ -517,6 +574,7 @@ final class FloatingBallView: NSView {
 
     var onClick: (() -> Void)?
     var onDoubleClick: (() -> Void)?
+    var onManualPlacement: (() -> Void)?
 
     private static let artwork = Bundle.main.url(forResource: "FloatingBall", withExtension: "png")
         .flatMap { NSImage(contentsOf: $0) }
@@ -649,6 +707,7 @@ final class FloatingBallView: NSView {
 
         if didDrag {
             finishDrag(animated: true)
+            onManualPlacement?()
             return
         }
 

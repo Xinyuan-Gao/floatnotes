@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import ServiceManagement
 
 enum TextStyleSlot: String, CaseIterable {
@@ -80,6 +81,7 @@ final class Settings {
 
     static let shared = Settings()
     static let didChange = Notification.Name("FloatNotesSettingsDidChange")
+    static let noteAppearanceDefaultsDidChange = Notification.Name("FloatNotesAppearanceDefaultsDidChange")
 
     private let d = UserDefaults.standard
 
@@ -104,6 +106,15 @@ final class Settings {
         NotificationCenter.default.post(name: Self.didChange, object: nil)
     }
 
+    var appLanguage: AppLanguage {
+        get { AppLanguage.preference(in: d) }
+        set {
+            // Snapshot the running language before staging new preferences.
+            _ = L10n.launchPreference
+            newValue.save(in: d)
+        }
+    }
+
     // MARK: - AI 助手
 
     var aiEnabled: Bool {
@@ -111,23 +122,64 @@ final class Settings {
         set {
             guard newValue != aiEnabled else { return }
             d.set(newValue, forKey: "aiEnabled")
+            AIClient.didChangeConfiguration()
             notify()
         }
     }
 
     var aiBaseURL: String {
         get { d.string(forKey: "aiBaseURL") ?? "" }
-        set { d.set(newValue, forKey: "aiBaseURL") }
+        set {
+            guard newValue != aiBaseURL else { return }
+            d.set(newValue, forKey: "aiBaseURL")
+            AIClient.didChangeConfiguration()
+        }
     }
 
     var aiModelName: String {
         get { d.string(forKey: "aiModelName") ?? "" }
-        set { d.set(newValue, forKey: "aiModelName") }
+        set {
+            guard newValue != aiModelName else { return }
+            d.set(newValue, forKey: "aiModelName")
+            AIClient.didChangeConfiguration()
+        }
     }
 
     var aiVisionModelName: String {
         get { d.string(forKey: "aiVisionModelName") ?? "" }
-        set { d.set(newValue, forKey: "aiVisionModelName") }
+        set {
+            guard newValue != aiVisionModelName else { return }
+            d.set(newValue, forKey: "aiVisionModelName")
+            AIClient.didChangeConfiguration()
+        }
+    }
+
+    // A declaration belongs to this exact destination and effective image model.
+    // Unknown and unsupported capabilities both fail closed until configured.
+    private var aiVisionCapabilityScope: Data? {
+        let base = aiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicit = aiVisionModelName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = explicit.isEmpty ? aiModelName.trimmingCharacters(in: .whitespacesAndNewlines) : explicit
+        guard !base.isEmpty, !model.isEmpty, let input = try? JSONEncoder().encode([base, model]) else { return nil }
+        return Data(SHA256.hash(data: input))
+    }
+
+    var aiVisionImageLimit: Int {
+        get {
+            guard let scope = aiVisionCapabilityScope,
+                  let saved = d.dictionary(forKey: "aiVisionCapability"),
+                  saved["scope"] as? Data == scope,
+                  let limit = saved["limit"] as? Int,
+                  (0...AIClient.RequestLimits.maxImages).contains(limit) else { return 0 }
+            return limit
+        }
+        set {
+            guard let scope = aiVisionCapabilityScope else { return }
+            let limit = min(max(newValue, 0), AIClient.RequestLimits.maxImages)
+            guard limit != aiVisionImageLimit else { return }
+            d.set(["scope": scope, "limit": limit], forKey: "aiVisionCapability")
+            AIClient.didChangeConfiguration()
+        }
     }
 
     var aiProviderPreset: String {
@@ -323,9 +375,9 @@ final class Settings {
         notify()
     }
 
-    /// 改名时把原笔记的单篇外观带到新文件名。
+    /// 外观由稳定身份管理，旧版字样仍由文件名索引。
     func migrateNoteAppearance(from oldID: String, to newID: String) {
-        for prefix in ["textStyles", "fontFamily", "fontSize", "bg", "theme", "opacity"] {
+        for prefix in ["textStyles", "fontFamily", "fontSize"] {
             let oldKey = "\(prefix).\(oldID)"
             d.set(d.object(forKey: oldKey), forKey: "\(prefix).\(newID)")
             d.removeObject(forKey: oldKey)
@@ -343,54 +395,30 @@ final class Settings {
 
     var captureToDailyNote: Bool { captureMode == "daily" }
 
-    // MARK: - 每笔记外观（按笔记 ID 独立记忆）
+    // MARK: - 默认笔记外观
 
-    func opacity(for id: String) -> Double {
-        guard let v = d.object(forKey: "opacity.\(id)") as? Double else { return 1.0 }
-        return min(max(v, 0.35), 1.0)
-    }
-
-    func setOpacity(_ v: Double, for id: String) {
-        d.set(min(max(v, 0.35), 1.0), forKey: "opacity.\(id)")
-        notify()
-    }
-
-    /// "auto" | "light" | "dark"
-    func theme(for id: String) -> String {
-        d.string(forKey: "theme.\(id)") ?? "auto"
-    }
-
-    func setTheme(_ t: String, for id: String) {
-        d.set(["auto", "light", "dark"].contains(t) ? t : "auto", forKey: "theme.\(id)")
-        notify()
-    }
-
-    // MARK: - 笔记背景
-
-    /// 全局默认背景（BackgroundCatalog 的 key）
-    var noteBackground: String {
-        get { d.string(forKey: "noteBackground") ?? "none" }
-        set { d.set(newValue, forKey: "noteBackground"); notify() }
-    }
-
-    /// 某篇笔记实际用的背景：它自己有覆盖就用它自己的，否则跟随全局
-    func background(for id: String) -> String {
-        d.string(forKey: "bg.\(id)") ?? noteBackground
-    }
-
-    /// 这篇笔记是不是单独设过背景
-    func hasOwnBackground(_ id: String) -> Bool {
-        d.object(forKey: "bg.\(id)") != nil
-    }
-
-    /// 给单篇设背景；传 nil 表示「跟随全局」
-    func setBackground(_ key: String?, for id: String) {
-        if let key {
-            d.set(key, forKey: "bg.\(id)")
-        } else {
-            d.removeObject(forKey: "bg.\(id)")
+    var noteAppearanceDefaults: NoteAppearance.Defaults {
+        get {
+            .init(background: d.string(forKey: "noteBackground") ?? "none",
+                  theme: NoteAppearance.validTheme(d.string(forKey: "noteTheme")) ?? "auto",
+                  opacity: NoteAppearance.validOpacity(d.object(forKey: "noteOpacity") as? Double) ?? 1)
         }
-        notify()
+        set {
+            let value = NoteAppearance.Defaults(background: newValue.background,
+                                                theme: NoteAppearance.validTheme(newValue.theme) ?? "auto",
+                                                opacity: NoteAppearance.validOpacity(newValue.opacity) ?? 1)
+            guard value != noteAppearanceDefaults else { return }
+            d.set(value.background, forKey: "noteBackground")
+            d.set(value.theme, forKey: "noteTheme")
+            d.set(value.opacity, forKey: "noteOpacity")
+            NotificationCenter.default.post(name: Self.noteAppearanceDefaultsDidChange, object: self)
+        }
+    }
+
+    /// 沿用既有全局背景键，设置页与兼容自检调用走同一份默认值。
+    var noteBackground: String {
+        get { noteAppearanceDefaults.background }
+        set { noteAppearanceDefaults.background = newValue }
     }
 
     // MARK: - 存储位置
@@ -454,13 +482,13 @@ enum LaunchAtLogin {
 
     /// 给用户看的状态说明
     static var statusDescription: String {
-        guard isAvailable else { return "不可用（未打包运行）" }
+        guard isAvailable else { return L10n.text("不可用（未打包运行）") }
         switch SMAppService.mainApp.status {
-        case .enabled: return "已开启"
-        case .notRegistered: return "未开启"
-        case .requiresApproval: return "需要在「系统设置 › 通用 › 登录项」中批准"
-        case .notFound: return "不可用（请把 App 移到「应用程序」文件夹）"
-        @unknown default: return "未知状态"
+        case .enabled: return L10n.text("已开启")
+        case .notRegistered: return L10n.text("未开启")
+        case .requiresApproval: return L10n.text("需要在「系统设置 › 通用 › 登录项」中批准")
+        case .notFound: return L10n.text("不可用（请把 App 移到「应用程序」文件夹）")
+        @unknown default: return L10n.text("未知状态")
         }
     }
 }

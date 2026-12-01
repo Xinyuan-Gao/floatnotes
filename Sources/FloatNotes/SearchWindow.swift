@@ -26,7 +26,7 @@ struct SearchView: View {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
-                TextField("搜索所有笔记…", text: $model.query)
+                TextField(L10n.text("搜索所有笔记…"), text: $model.query)
                     .textFieldStyle(.plain)
                     .font(.system(size: 15))
                     .focused($focused)
@@ -50,10 +50,10 @@ struct SearchView: View {
             if model.hits.isEmpty {
                 VStack(spacing: 6) {
                     Spacer()
-                    Text(model.query.isEmpty ? "输入关键词开始搜索" : "没有匹配的笔记")
+                    Text(model.query.isEmpty ? L10n.text("输入关键词开始搜索") : L10n.text("没有匹配的笔记"))
                         .foregroundStyle(.secondary)
                     if model.query.isEmpty {
-                        Text("会同时搜索笔记标题和正文")
+                        Text(L10n.text("会同时搜索笔记标题和正文"))
                             .font(.caption).foregroundStyle(.tertiary)
                     }
                     Spacer()
@@ -72,10 +72,10 @@ struct SearchView: View {
 
             Divider()
             HStack {
-                Text("\(model.hits.count) 条结果")
+                Text(L10n.text("\(model.hits.count) 条结果"))
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Text("↩ 打开 · esc 关闭")
+                Text(L10n.text("↩ 打开 · esc 关闭"))
                     .font(.caption).foregroundStyle(.tertiary)
             }
             .padding(.horizontal, 14)
@@ -133,6 +133,7 @@ final class SearchWindowController {
     }
 
     func show() {
+        guard MeetingPrivacyShield.allowsSensitivePresentation else { return }
         let view = SearchView(
             model: model,
             onOpen: { [weak self] id in
@@ -149,8 +150,8 @@ final class SearchWindowController {
             return
         }
 
-        let w = NSWindow(contentViewController: NSHostingController(rootView: view))
-        w.title = "搜索笔记"
+        let w = MeetingSensitiveWindow(contentViewController: NSHostingController(rootView: view))
+        w.title = L10n.text("搜索笔记")
         w.styleMask = [.titled, .closable, .fullSizeContentView]
         w.titlebarAppearsTransparent = true
         w.titleVisibility = .hidden

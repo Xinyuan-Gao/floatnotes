@@ -96,6 +96,7 @@ enum DailyNoteTriage {
         let targetID: String
         var message: String? = nil
         var movedIDs: Set<DailyEntry.ID> = []
+        var operationID: UUID?
     }
 
     /// 局部复制已经落盘时，记录两篇笔记的原始与预期状态。恢复仅处理这两份确切的版本。
@@ -142,87 +143,101 @@ enum DailyNoteTriage {
     }
 
     static func archive(groups: [ArchiveGroup], from dailyID: String, dateString: String,
-                        reviewedCounts: [String: Int]? = nil) -> [ArchiveResult] {
-        let store = NoteStore.shared
-        let journal = store.root.appendingPathComponent(".floatnotes-pending-archive.json")
-        var results: [ArchiveResult] = []
-
-        // Keep each item's identity through the batch even when an earlier group removed one
-        // of two byte-identical excerpts and changed their occurrence numbers on disk.
-        var remainingIDs: [DailyEntry.ID] = []
-        var eligibleIDs: Set<DailyEntry.ID> = []
-        var expectedDaily: String?
-        for group in groups {
-            var result = ArchiveResult(failed: group.entries.count, targetID: group.targetID)
-            do {
-                guard validID(dailyID), validID(group.targetID), group.targetID != dailyID else {
-                    throw ArchiveError.invalidTarget
-                }
-                guard try recover(journal, store: store) else { throw ArchiveError.recovery }
-                guard store.flushPendingWrite(for: dailyID), store.flushPendingWrite(for: group.targetID),
-                      let daily = try readNote(dailyID, store: store) else { throw ArchiveError.writeDaily }
-                if let expectedDaily, expectedDaily != daily { throw ArchiveError.sourceChanged }
-                let sections = sections(in: daily)
-                if expectedDaily == nil {
-                    remainingIDs = sections.map(\.entry.id)
-                    let diskCounts = Dictionary(grouping: remainingIDs, by: \.raw).mapValues(\.count)
-                    eligibleIDs = Set(remainingIDs.filter { id in
-                        reviewedCounts.map { $0[id.raw] == diskCounts[id.raw] } ?? true
-                    })
-                }
-                expectedDaily = daily
-                let requestedIDs = Set(group.entries.map(\.id))
-                let matched = zip(sections, remainingIDs).filter {
-                    requestedIDs.contains($0.1) && eligibleIDs.contains($0.1)
-                }
-                guard !matched.isEmpty else { throw ArchiveError.sourceChanged }
-                let originalTarget = try readNote(group.targetID, store: store)
-                guard originalTarget != nil || group.allowsCreation else { throw ArchiveError.invalidTarget }
-                guard !group.requiresNew || originalTarget == nil else { throw ArchiveError.invalidTarget }
-
-                var target = originalTarget ?? ""
-                if target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    target = "# \(group.targetID)\n"
-                }
-                if !target.hasSuffix("\n") { target += "\n" }
-                target += "\n" + matched.map { reheaded($0.0.entry, dateString: dateString) }
-                    .joined(separator: "\n\n") + "\n"
-
-                let cleaned = removing(matched.map(\.0), from: daily)
-                let pending = PendingArchive(dailyID: dailyID, targetID: group.targetID, originalDaily: daily,
-                                             updatedDaily: cleaned, originalTarget: originalTarget, updatedTarget: target)
-                try commit(pending, journal: journal, store: store)
-                expectedDaily = cleaned
-                result.movedIDs = Set(matched.map(\.1))
-                remainingIDs.removeAll { result.movedIDs.contains($0) }
-                result.moved = matched.count
-                result.failed -= matched.count
-                if result.failed > 0 { result.message = ArchiveError.sourceChanged.localizedDescription }
-            } catch {
-                result.message = error.localizedDescription
+                        reviewedCounts: [String: Int]? = nil,
+                        expectedVersions: [String: ReversibleOperation.Snapshot]? = nil,
+                        expectedLibraryID: UUID? = nil, aiDerived: Bool = false) -> [ArchiveResult] {
+        let notes = NoteStore.shared
+        var results = groups.map { ArchiveResult(failed: $0.entries.count, targetID: $0.targetID) }
+        do {
+            guard let library = notes.appearanceLibraryID(create: true),
+                  expectedLibraryID == nil || expectedLibraryID == library else {
+                throw LibraryOperations.Failure.libraryChanged
             }
-            results.append(result)
+            let targets = groups.map(\.targetID)
+            guard !groups.isEmpty, validID(dailyID), targets.allSatisfy(validID), !targets.contains(dailyID),
+                  Set(targets).count == targets.count else { throw ArchiveError.invalidTarget }
+            try recoverLegacyArchive()
+            for id in [dailyID] + targets {
+                guard notes.flushPendingWrite(for: id) else { throw LibraryOperations.Failure.versionChanged(id) }
+            }
+            let source = try checkedSnapshot(dailyID, versions: expectedVersions)
+            guard source.data != nil else { throw ArchiveError.sourceChanged }
+            let daily = try LibraryOperations.markdown(source)
+            let parts = sections(in: daily)
+            let counts = Dictionary(grouping: parts, by: { $0.entry.raw }).mapValues(\.count)
+            var changes: [ReversibleOperation.Change] = []
+            var affected: Set<DailyEntry.ID> = []
+            var references = DraftAttachmentReferences.inMarkdown(daily)
+            for (index, group) in groups.enumerated() {
+                let requested = Set(group.entries.map(\.id))
+                let matched = parts.filter { requested.contains($0.entry.id) }
+                let eligible = matched.filter { part in reviewedCounts.map { $0[part.entry.raw] == counts[part.entry.raw] } ?? true }
+                guard !requested.isEmpty, requested.count == group.entries.count,
+                      eligible.count == requested.count, affected.isDisjoint(with: requested) else {
+                    throw ArchiveError.sourceChanged
+                }
+                let snapshot = try checkedSnapshot(group.targetID, versions: expectedVersions)
+                guard snapshot.data != nil || group.allowsCreation else { throw ArchiveError.invalidTarget }
+                guard !group.requiresNew || snapshot.data == nil else { throw ArchiveError.invalidTarget }
+                var target = try LibraryOperations.markdown(snapshot)
+                references.formUnion(DraftAttachmentReferences.inMarkdown(target))
+                if target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { target = "# \(group.targetID)\n" }
+                if !target.hasSuffix("\n") { target += "\n" }
+                target += "\n" + eligible.map { reheaded($0.entry, dateString: dateString) }.joined(separator: "\n\n") + "\n"
+                references.formUnion(DraftAttachmentReferences.inMarkdown(target))
+                changes.append(.init(target: .note(group.targetID), before: snapshot.data, after: Data(target.utf8),
+                                     expectedVersion: snapshot.version))
+                affected.formUnion(requested)
+                results[index].movedIDs = requested
+            }
+            let cleaned = removing(parts.filter { affected.contains($0.entry.id) }, from: daily)
+            changes.append(.init(target: .note(dailyID), before: source.data, after: Data(cleaned.utf8),
+                                 expectedVersion: source.version))
+            let record = try LibraryOperations.shared.commit(.init(libraryID: library,
+                kind: aiDerived ? .archiveAI : .archive, title: "归档今日摘录 · " + targets.joined(separator: "、"),
+                changes: changes, attachmentReferences: references))
+            for index in results.indices {
+                results[index].moved = results[index].movedIDs.count
+                results[index].failed = 0
+                results[index].operationID = record.operationID
+            }
+        } catch {
+            for index in results.indices {
+                results[index].movedIDs = []
+                results[index].message = error.localizedDescription
+            }
         }
         return results
     }
 
-    private static func commit(_ pending: PendingArchive, journal: URL, store: NoteStore) throws {
-        guard try readNote(pending.dailyID, store: store) == pending.originalDaily,
-              try readNote(pending.targetID, store: store) == pending.originalTarget else {
-            throw ArchiveError.sourceChanged
+    static func trash(entries: [DailyEntry], from dailyID: String, expectedLibraryID: UUID,
+                      expectedVersions: [String: ReversibleOperation.Snapshot]? = nil) throws -> UUID {
+        guard NoteStore.shared.appearanceLibraryID() == expectedLibraryID else {
+            throw LibraryOperations.Failure.libraryChanged
         }
-        try JSONEncoder().encode(pending).write(to: journal, options: .atomic)
+        let snapshot = try checkedSnapshot(dailyID, versions: expectedVersions)
+        let original = try LibraryOperations.markdown(snapshot)
+        let ids = Set(entries.map(\.id))
+        let matched = sections(in: original).filter { ids.contains($0.entry.id) }
+        guard !ids.isEmpty, matched.count == ids.count else { throw ArchiveError.sourceChanged }
+        let updated = removing(matched, from: original)
+        return try LibraryOperations.shared.commit(.init(libraryID: expectedLibraryID, kind: .trash,
+            title: "移入废纸篓 · 今日摘录", changes: [.init(target: .note(dailyID), before: snapshot.data,
+                after: Data(updated.utf8), expectedVersion: snapshot.version)],
+            attachmentReferences: DraftAttachmentReferences.inMarkdown(original))).operationID
+    }
 
-        guard store.replaceAll(pending.targetID, with: pending.updatedTarget) else {
-            _ = try? recover(journal, store: store)
-            throw ArchiveError.writeTarget
-        }
-        guard (try? readNote(pending.dailyID, store: store)) == pending.originalDaily,
-              store.replaceAll(pending.dailyID, with: pending.updatedDaily) else {
-            guard (try? recover(journal, store: store)) == true else { throw ArchiveError.recovery }
-            throw ArchiveError.writeDaily
-        }
-        try? FileManager.default.removeItem(at: journal)
+    private static func checkedSnapshot(_ id: String, versions: [String: ReversibleOperation.Snapshot]?) throws
+        -> ReversibleOperation.Snapshot {
+        let observed = try NoteStore.shared.aiSnapshot(id)
+        if let versions, versions[id] != observed { throw LibraryOperations.Failure.versionChanged(id) }
+        return observed
+    }
+
+    static func recoverLegacyArchive() throws {
+        let store = NoteStore.shared
+        let journal = store.root.appendingPathComponent(".floatnotes-pending-archive.json")
+        guard try recover(journal, store: store) else { throw ArchiveError.recovery }
     }
 
     private static func recover(_ journal: URL, store: NoteStore) throws -> Bool {
@@ -263,10 +278,10 @@ enum DailyNoteTriage {
         return try String(contentsOf: file, encoding: .utf8)
     }
 
-    private static func reheaded(_ entry: DailyEntry, dateString: String) -> String {
+    static func reheaded(_ entry: DailyEntry, dateString: String) -> String {
         let date = entry.time.isEmpty ? dateString : "\(dateString) \(entry.time)"
         let body = entry.raw.split(separator: "\n", omittingEmptySubsequences: false).dropFirst().joined(separator: "\n")
-        return "## \(date) · \(entry.title)\n" + body
+        return "## \(date) · \(entry.title)\n" + DraftAttachmentReferences.portableBody(body)
     }
 
     static func remove(entries: [DailyEntry], from content: String) -> String {

@@ -3,27 +3,34 @@ import Security
 
 enum AIKeychain {
     struct CredentialError: LocalizedError {
-        var errorDescription: String? { "无法读取或保存 API Key，请检查钥匙串访问权限。" }
+        var errorDescription: String? { L10n.text("无法读取或保存 API Key，请检查钥匙串访问权限。") }
     }
 
     private static let activeAccount = "active"
     private static let testFilePath = ProcessInfo.processInfo.environment["FLOATNOTES_AI_KEYCHAIN_TEST_FILE"]
     private static let lock = NSLock()
+    private final class Revision: @unchecked Sendable { var value: UInt64 = 0 }
+    private static let credentialRevision = Revision()
+    static var revision: UInt64 { lock.withLock { credentialRevision.value } }
     private static let service = (Bundle.main.bundleIdentifier ?? "com.xy.floatnotes") + ".ai"
 
-    static func load(legacyOrigin: String?) throws -> String {
+    static func load(legacyOrigin: String?, migrateLegacyCredential: Bool = true) throws -> String {
         try lock.withLock {
             // 已保存的空值表示用户主动清空，避免再次迁回旧版凭据。
             if let active = try load(account: activeAccount) { return active }
             guard let legacyOrigin, let key = try load(account: legacyOrigin), !key.isEmpty else { return "" }
-            try save(key, account: activeAccount)
+            if migrateLegacyCredential { try save(key, account: activeAccount) }
             return key
         }
     }
 
     static func save(_ value: String) throws {
         let key = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        try lock.withLock { try save(key, account: activeAccount) }
+        try lock.withLock {
+            try save(key, account: activeAccount)
+            credentialRevision.value &+= 1
+        }
+        NotificationCenter.default.post(name: AIClient.configurationDidChange, object: nil)
     }
 
     private static func load(account: String) throws -> String? {

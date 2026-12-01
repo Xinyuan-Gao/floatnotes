@@ -1,10 +1,12 @@
 import AppKit
+import ImageIO
+import UniformTypeIdentifiers
 
 // MARK: - 固定图片窗口
 
 /// 被「钉」在屏幕上的截图。和笔记窗口一样永远置顶、跟到所有 Space，
 /// 也可以拖到任意位置、自由缩放。
-final class PinnedImagePanel: NSPanel {
+final class PinnedImagePanel: MeetingSensitivePanel {
 
     override var canBecomeKey: Bool { true }     // 要能收 ⌘C
     override var canBecomeMain: Bool { true }
@@ -32,7 +34,7 @@ final class PinnedImagePanel: NSPanel {
         minSize = NSSize(width: 90, height: 60)
         animationBehavior = .utilityWindow
         sharingType = Settings.shared.windowSharingType
-        setAccessibilityLabel("固定图片")
+        setAccessibilityLabel(L10n.text("固定图片"))
     }
 
     /// 让窗口菜单里的「关闭 ⌘W」对固定图真的有效。
@@ -66,6 +68,7 @@ final class PinnedImageView: NSView {
 
     private let image: NSImage
     private let original: CGImage?
+    let multimodalID = UUID()
     var onClose: (() -> Void)?
     var onCloseAll: (() -> Void)?
 
@@ -73,7 +76,12 @@ final class PinnedImageView: NSView {
     private var closeButton: NSButton?
     private var toolbar: PinnedImageToolbar?
     private var selectedTool: PinnedAnnotation.Tool?
-    private var annotations: [PinnedAnnotation] = []
+    private var annotations: [PinnedAnnotation] = [] {
+        didSet { imageRevision = UUID() }
+    }
+    private var imageRevision = UUID()
+    private var preservedRevision: UUID?
+    var hasUnpreservedResult: Bool { preservedRevision != imageRevision || textSession != nil || draft != nil }
     private var selectedIndex: Int?
     private var draft: PinnedAnnotation?
     private var editDrag: EditDrag?
@@ -155,8 +163,8 @@ final class PinnedImageView: NSView {
         b.layer?.cornerRadius = size / 2
         b.target = self
         b.action = #selector(closeAction)
-        b.toolTip = "关闭（也可以按 Esc 或 ⌘W）"
-        b.setAccessibilityLabel("关闭固定图片")
+        b.toolTip = L10n.text("关闭（也可以按 Esc 或 ⌘W）")
+        b.setAccessibilityLabel(L10n.text("关闭固定图片"))
         b.isHidden = true
         // 窗口拉高拉矮时，✕ 得一直贴着上边
         b.autoresizingMask = [.minYMargin]
@@ -582,7 +590,7 @@ final class PinnedImageView: NSView {
     private func beginText(at anchor: CGPoint, index: Int?) {
         let existing = index.map { annotations[$0] }
         let editor = PinnedTextEditor(text: existing?.text ?? "")
-        editor.setAccessibilityLabel("文字标注输入")
+        editor.setAccessibilityLabel(L10n.text("文字标注输入"))
         editor.onCommit = { [weak self] in self?.finishText(commit: true) }
         editor.onCancel = { [weak self] in self?.finishText(commit: false) }
         editor.onTextChange = { [weak self] in
@@ -699,10 +707,10 @@ final class PinnedImageView: NSView {
         } else if original == nil {
             ScreenCapture.copyToPasteboard(image)
         } else {
-            CaptureToast.shared.show("无法合成图片", accent: .systemRed)
+            CaptureToast.shared.show(L10n.text("无法合成图片"), accent: .systemRed)
             return
         }
-        CaptureToast.shared.show("截图已复制 · 可直接 ⌘V 粘进笔记")
+        CaptureToast.shared.show(L10n.text("截图已复制 · 可直接 ⌘V 粘进笔记"))
     }
 
     @objc private func saveAction() {
@@ -712,17 +720,18 @@ final class PinnedImageView: NSView {
         panel.allowedContentTypes = [.png]
         panel.canCreateDirectories = true
         NSApp.activate(ignoringOtherApps: true)
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard panel.runMeetingSensitiveModal() == .OK, let url = panel.url else { return }
         guard let composite = compositedImage,
               let png = NSBitmapImageRep(cgImage: composite).representation(using: .png, properties: [:]) else {
-            CaptureToast.shared.show("无法合成图片", accent: .systemRed)
+            CaptureToast.shared.show(L10n.text("无法合成图片"), accent: .systemRed)
             return
         }
         do {
             try png.write(to: url, options: .atomic)
-            CaptureToast.shared.show("已存为 \(url.lastPathComponent)")
+            preservedRevision = imageRevision
+            CaptureToast.shared.show(L10n.text("已存为 \(url.lastPathComponent)"))
         } catch {
-            CaptureToast.shared.show("保存失败", accent: .systemRed)
+            CaptureToast.shared.show(L10n.text("保存失败"), accent: .systemRed)
         }
     }
 
@@ -730,40 +739,39 @@ final class PinnedImageView: NSView {
     @objc private func recognizeAndAppend() { recognize(.appendToNote) }
 
     @objc private func askAI() {
-        guard Settings.shared.aiEnabled else { return }
-        finishText(commit: true)
-        guard let composite = compositedImage else {
-            CaptureToast.shared.show("无法准备钉图，请重试", accent: .systemRed)
+        guard MeetingPrivacyShield.allowsSensitivePresentation, Settings.shared.aiEnabled else { return }
+        guard let source = multimodalSnapshot() else {
+            CaptureToast.shared.show(L10n.text("无法准备钉图，请重试"), accent: .systemRed)
             return
         }
-        let root = NoteStore.shared.root
-        func canSave() -> Bool {
-            guard NoteStore.shared.root == root else {
-                CaptureToast.shared.show("笔记目录已更改，请重新打开问 AI", accent: .systemOrange)
-                return false
-            }
-            return true
+        MainActor.assumeIsolated { MultimodalPanel.open(source: source, anchor: window?.frame) }
+    }
+
+    func multimodalSnapshot() -> MultimodalBatch.Source? {
+        guard MeetingPrivacyShield.allowsSensitivePresentation else { return nil }
+        finishText(commit: true)
+        guard let original else { return nil }
+        guard let composite = compositedImage else { return nil }
+        let redactions = annotations.filter { $0.tool == .mosaic }
+        let selection = redactions.isEmpty ? original : PinnedAnnotation.composite(original, annotations: redactions)
+        let pixelFrame = CGRect(x: 0, y: 0, width: original.width, height: original.height)
+        let text = annotations.enumerated().compactMap { index, annotation -> MultimodalBatch.Annotation? in
+            let value = annotation.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard annotation.tool == .text, !value.isEmpty else { return nil }
+            let physical = annotation.bounds(in: pixelFrame).intersection(pixelFrame)
+            guard !physical.isNull, !physical.isEmpty,
+                  !redactions.contains(where: { $0.bounds(in: pixelFrame).intersects(physical) }) else { return nil }
+            let bounds = CGRect(x: physical.minX / pixelFrame.width, y: 1 - physical.maxY / pixelFrame.height,
+                                width: physical.width / pixelFrame.width, height: physical.height / pixelFrame.height)
+            return .init(id: "A\(index + 1)", text: value, bounds: bounds)
         }
-        AIPopupPanel.show(title: "钉图 · 问 AI", context: "请分析这张用户截取并标注的图片。标注是理解重点的线索。",
-                          image: composite, anchor: window?.frame, prompts: [
-            .init(title: "讲解这张图", text: "讲解这张图，说明标注圈出的重点。"),
-            .init(title: "翻译图中内容", text: "翻译图中内容，保留原有层次。"),
-            .init(title: "拆解公式 / 代码", text: "逐步拆解图中的公式或代码，解释关键步骤。"),
-            .init(title: "提炼要点", text: "提炼图片里的关键信息和行动要点。")
-        ], actions: [
-            .init(title: "仅存文字") { answer in
-                if canSave() { ImageOCR.appendAIAnswerToNote(answer) }
-            },
-            .init(title: "连图带解存进笔记") { answer in
-                if canSave() { ImageOCR.insertImage(composite, caption: answer) }
-            }
-        ])
+        return .init(id: multimodalID, annotated: composite, selection: selection, annotations: text)
     }
 
     private func recognize(_ action: ImageOCR.Action) {
         guard !isWorking else { return }
         guard let original else {
-            CaptureToast.shared.show("无法读取原始截图", accent: .systemRed)
+            CaptureToast.shared.show(L10n.text("无法读取原始截图"), accent: .systemRed)
             return
         }
         updateWorking(true)
@@ -774,11 +782,26 @@ final class PinnedImageView: NSView {
         guard !isWorking else { return }
         finishText(commit: true)
         guard let composite = compositedImage else {
-            CaptureToast.shared.show("无法合成图片", accent: .systemRed)
+            CaptureToast.shared.show(L10n.text("无法合成图片"), accent: .systemRed)
             return
         }
         updateWorking(true)
         ImageOCR.insertImage(composite) { [weak self] in self?.updateWorking(false) }
+    }
+
+    @objc private func saveAsDraft() {
+        guard !isWorking else { return }
+        finishText(commit: true)
+        guard let composite = compositedImage else {
+            CaptureToast.shared.show(L10n.text("无法合成图片"), accent: .systemRed)
+            return
+        }
+        updateWorking(true)
+        let version = imageRevision
+        ImageOCR.saveTemporaryDraft(composite) { [weak self] saved in
+            if saved { self?.preservedRevision = version }
+            self?.updateWorking(false)
+        }
     }
 
     private func updateWorking(_ working: Bool) {
@@ -806,19 +829,20 @@ final class PinnedImageView: NSView {
             item.target = self
             menu.addItem(item)
         }
-        add("撤销标注", symbol: "arrow.uturn.backward", action: #selector(undoAnnotation), key: "z",
+        add(L10n.text("撤销标注"), symbol: "arrow.uturn.backward", action: #selector(undoAnnotation), key: "z",
             enabled: !history.isEmpty)
         menu.addItem(.separator())
-        add("识别文字并复制", symbol: "text.viewfinder", action: #selector(recognizeAndCopy), key: "t",
+        add(L10n.text("识别文字并复制"), symbol: "text.viewfinder", action: #selector(recognizeAndCopy), key: "t",
             enabled: !isWorking)
-        add("识别文字并存入笔记", symbol: "doc.text", action: #selector(recognizeAndAppend), enabled: !isWorking)
-        if Settings.shared.aiEnabled { add("问 AI", symbol: "sparkles", action: #selector(askAI)) }
-        add("存进笔记", symbol: "tray.and.arrow.down", action: #selector(insertInNote), enabled: !isWorking)
-        add("复制图片", symbol: "doc.on.doc", action: #selector(copy(_:)), key: "c")
-        add("存储为 PNG…", symbol: "square.and.arrow.down", action: #selector(saveAction), key: "s")
+        add(L10n.text("识别文字并存入笔记"), symbol: "doc.text", action: #selector(recognizeAndAppend), enabled: !isWorking)
+        if Settings.shared.aiEnabled { add(L10n.text("问 AI"), symbol: "sparkles", action: #selector(askAI)) }
+        add(L10n.text("保存为草稿…"), symbol: "square.and.pencil", action: #selector(saveAsDraft), enabled: !isWorking)
+        add(L10n.text("存进笔记"), symbol: "tray.and.arrow.down", action: #selector(insertInNote), enabled: !isWorking)
+        add(L10n.text("复制图片"), symbol: "doc.on.doc", action: #selector(copy(_:)), key: "c")
+        add(L10n.text("存储为 PNG…"), symbol: "square.and.arrow.down", action: #selector(saveAction), key: "s")
         menu.addItem(.separator())
-        add("关闭钉图", symbol: "xmark", action: #selector(closeAction), key: "w")
-        add("关闭全部固定图片", symbol: "pin.slash", action: #selector(closeAllAction))
+        add(L10n.text("关闭钉图"), symbol: "xmark", action: #selector(closeAction), key: "w")
+        add(L10n.text("关闭全部固定图片"), symbol: "pin.slash", action: #selector(closeAllAction))
         return menu
     }
 
@@ -847,6 +871,9 @@ final class PinnedImageManager {
 
     var count: Int { panels.count }
     var isEmpty: Bool { panels.isEmpty }
+    var hasUnpreservedResults: Bool {
+        panels.contains { ($0.contentView as? PinnedImageView)?.hasUnpreservedResult == true }
+    }
 
     /// 钉一张图。`sourceRect` 是截图时框选的屏幕区域（Cocoa 全局坐标），
     /// 用来把图片摆在它旁边，方便对照。
@@ -888,6 +915,70 @@ final class PinnedImageManager {
 
     func panel(at index: Int) -> PinnedImagePanel? {
         index >= 0 && index < panels.count ? panels[index] : nil
+    }
+
+    @MainActor
+    var multimodalPinIDs: [UUID] {
+        guard MeetingPrivacyShield.allowsSensitivePresentation else { return [] }
+        return panels.compactMap { ($0.contentView as? PinnedImageView)?.multimodalID }
+    }
+
+    @MainActor
+    func multimodalSnapshot(_ id: UUID) -> MultimodalBatch.Source? {
+        panels.lazy.compactMap { $0.contentView as? PinnedImageView }
+            .first(where: { $0.multimodalID == id })?.multimodalSnapshot()
+    }
+
+    @MainActor
+    func reuseExistingPin() {
+        guard MeetingPrivacyShield.allowsSensitivePresentation else { return }
+        guard !panels.isEmpty else {
+            CaptureToast.shared.show(L10n.text("当前没有可复用的钉图，可导入本地图片"), accent: .systemOrange) {
+                self.importImage()
+            }
+            return
+        }
+        if let panel = panels.last, panels.count == 1 { panel.orderFrontRegardless(); return }
+        let choices = NSAlert()
+        choices.messageText = L10n.text("选择已有钉图")
+        choices.addButton(withTitle: L10n.text("显示"))
+        choices.addButton(withTitle: L10n.text("取消"))
+        let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 240, height: 26), pullsDown: false)
+        let shown = panels
+        picker.addItems(withTitles: shown.indices.map { L10n.text("第 \($0 + 1) 张钉图") })
+        choices.accessoryView = picker
+        guard choices.runMeetingSensitiveModal() == .alertFirstButtonReturn,
+              shown.indices.contains(picker.indexOfSelectedItem) else { return }
+        let selected = shown[picker.indexOfSelectedItem]
+        if panels.contains(where: { $0 === selected }) { selected.orderFrontRegardless() }
+    }
+
+    @MainActor
+    func importImage() {
+        guard let pixels = Self.chooseLocalImage() else { return }
+        pin(NSImage(cgImage: pixels, size: CGSize(width: pixels.width, height: pixels.height)), original: pixels)
+    }
+
+    @MainActor
+    static func chooseLocalImage() -> CGImage? {
+        guard let generation = MeetingPrivacyShield.presentationGeneration else { return nil }
+        let panel = NSOpenPanel()
+        panel.title = L10n.text("手动导入本地图片")
+        panel.allowedContentTypes = [.image]
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runMeetingSensitiveModal() == .OK, let url = panel.url,
+              MeetingPrivacyShield.presentationGeneration == generation else { return nil }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 8192
+              ] as CFDictionary) else {
+            CaptureToast.shared.show(L10n.text("无法读取所选图片，请选用其他文件"), accent: .systemOrange)
+            return nil
+        }
+        return image
     }
 
     private func applySettings() {

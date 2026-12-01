@@ -6,6 +6,7 @@ private struct LibraryNote: Identifiable {
     let content: String
     let modified: Date
     let preview: String
+    let directory: URL
 }
 
 private final class NoteLibraryModel: ObservableObject {
@@ -54,10 +55,10 @@ private final class NoteLibraryModel: ObservableObject {
         let work = DispatchWorkItem { [weak self] in
             let entries = NoteStore.shared.allNotes().map { item in
                 LibraryNote(id: item.id, content: item.content, modified: item.modified,
-                            preview: NoteLibraryWindow.preview(of: item.content))
+                            preview: NoteLibraryWindow.preview(of: item.content), directory: directory)
             }
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.readRevision == revision else { return }
+                guard let self, self.readRevision == revision, NoteStore.shared.root == directory else { return }
                 self.notes = entries
                 self.loaded = true
             }
@@ -76,9 +77,7 @@ private struct NoteLibraryView: View {
     @ObservedObject var model: NoteLibraryModel
     let openToday: () -> Void
     let create: () -> Void
-    let rename: (String) -> Void
-    let reveal: (String) -> Void
-    let delete: (String) -> Void
+    let perform: (NoteActionRouter.Action, NoteAppearanceIdentity) -> Void
 
     @FocusState private var searchFocused: Bool
 
@@ -88,7 +87,7 @@ private struct NoteLibraryView: View {
             toolbar
             Divider()
             if !model.loaded {
-                ProgressView("正在读取笔记…")
+                ProgressView(L10n.text("正在读取笔记…"))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if notes.isEmpty {
                 emptyState
@@ -111,12 +110,12 @@ private struct NoteLibraryView: View {
             }
             Divider()
             HStack {
-                Text("\(notes.count) 篇笔记")
+                Text(L10n.text("\(notes.count) 篇笔记"))
                 Spacer()
                 HStack(spacing: 5) {
                     Circle().fill(Color.accentColor).frame(width: 6, height: 6)
                         .accessibilityHidden(true)
-                    Text("已打开")
+                    Text(L10n.text("已打开"))
                 }
             }
             .font(.caption)
@@ -135,7 +134,7 @@ private struct NoteLibraryView: View {
             HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
-                TextField("搜索标题或正文", text: $model.query)
+                TextField(L10n.text("搜索标题或正文"), text: $model.query)
                     .textFieldStyle(.plain)
                     .focused($searchFocused)
                     .onChange(of: model.query) { _, _ in model.selection = nil }
@@ -150,7 +149,7 @@ private struct NoteLibraryView: View {
                         Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("清空搜索")
+                    .accessibilityLabel(L10n.text("清空搜索"))
                 }
             }
             .padding(.horizontal, 9)
@@ -158,22 +157,22 @@ private struct NoteLibraryView: View {
             .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 7))
             .frame(minWidth: 132, maxWidth: .infinity)
 
-            Picker("排序", selection: $model.sort) {
+            Picker(L10n.text("排序"), selection: $model.sort) {
                 ForEach(NoteLibraryModel.Sort.allCases) { sort in
-                    Text(sort.rawValue).tag(sort)
+                    Text(sort == .modified ? L10n.text("最近修改") : L10n.text("名称")).tag(sort)
                 }
             }
             .labelsHidden()
             .fixedSize()
-            .accessibilityLabel("笔记排序")
+            .accessibilityLabel(L10n.text("笔记排序"))
 
             Button(action: openToday) {
-                Label("今日笔记", systemImage: "calendar")
+                Label(L10n.text("今日笔记"), systemImage: "calendar")
             }
             .fixedSize()
 
             Button(action: create) {
-                Label("新建笔记", systemImage: "plus")
+                Label(L10n.text("新建笔记"), systemImage: "plus")
             }
             .buttonStyle(.borderedProminent)
             .fixedSize()
@@ -188,10 +187,10 @@ private struct NoteLibraryView: View {
             Image(systemName: model.query.isEmpty ? "note.text" : "magnifyingglass")
                 .font(.system(size: 28, weight: .light))
                 .foregroundStyle(.secondary)
-            Text(model.query.isEmpty ? "还没有笔记" : "没有匹配的笔记")
+            Text(model.query.isEmpty ? L10n.text("还没有笔记") : L10n.text("没有匹配的笔记"))
                 .font(.headline)
             if model.query.isEmpty {
-                Text("点击「新建笔记」开始记录")
+                Text(L10n.text("点击「新建笔记」开始记录"))
                     .foregroundStyle(.secondary)
             }
         }
@@ -201,7 +200,7 @@ private struct NoteLibraryView: View {
     private func row(_ note: LibraryNote) -> some View {
         let isOpen = model.opened.contains(note.id)
         return Button {
-            open(note.id)
+            open(note)
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: "doc.text")
@@ -239,26 +238,35 @@ private struct NoteLibraryView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(note.id)
-        .accessibilityValue(isOpen ? "已打开" : "未打开")
+        .accessibilityValue(isOpen ? L10n.text("已打开") : L10n.text("未打开"))
         .accessibilityHint(note.preview)
         .contextMenu {
-            Button("重命名…") { rename(note.id) }
-            Button("在访达中显示") { reveal(note.id) }
-            Divider()
-            Button("删除…", role: .destructive) { delete(note.id) }
+            Text(L10n.text("\(note.id) · 仅这篇"))
+            if note.directory == NoteStore.shared.root,
+               let identity = NoteStore.shared.appearanceIdentity(for: note.id) {
+                Divider()
+                ForEach(NoteActionRouter.shared.actions(for: .library)) { action in
+                    Button(NoteActionRouter.shared.title(for: action, identity: identity), role: action == .trash ? .destructive : nil) {
+                        if action == .open { model.selection = note.id }
+                        perform(action, identity)
+                    }
+                }
+            }
         }
     }
 
     private func openSelected() {
         let notes = model.visibleNotes
         if let note = notes.first(where: { $0.id == model.selection }) ?? notes.first {
-            open(note.id)
+            open(note)
         }
     }
 
-    private func open(_ id: String) {
-        model.selection = id
-        NoteWindowManager.shared.open(id)
+    private func open(_ note: LibraryNote) {
+        guard note.directory == NoteStore.shared.root,
+              let identity = NoteStore.shared.appearanceIdentity(for: note.id) else { return }
+        model.selection = note.id
+        perform(.open, identity)
     }
 
     private func moveSelection(by delta: Int) -> KeyPress.Result {
@@ -298,6 +306,7 @@ final class NoteLibraryWindow {
     }
 
     func show(openToday: @escaping () -> Void) {
+        guard MeetingPrivacyShield.allowsSensitivePresentation else { return }
         self.openToday = openToday
         let window = self.window ?? makeWindow()
         window.makeKeyAndOrderFront(nil)
@@ -319,15 +328,17 @@ final class NoteLibraryWindow {
                 guard let window = self?.window else { return }
                 NoteWindowManager.shared.promptNewNote(attachedTo: window)
             },
-            rename: { [weak self] id in self?.beginRename(id) },
-            reveal: { id in
-                guard NoteStore.shared.flushPendingWrite(for: id) else { return }
-                NSWorkspace.shared.activateFileViewerSelecting([NoteStore.shared.url(for: id)])
-            },
-            delete: { [weak self] id in self?.confirmDelete(id) }
+            perform: { [weak self] action, identity in
+                guard let self, let anchor = self.window?.contentView else { return }
+                let rect = NSRect(x: anchor.bounds.midX, y: anchor.bounds.midY, width: 1, height: 1)
+                NoteActionRouter.shared.perform(action, for: identity, anchor: anchor, rect: rect) { [weak self] newID in
+                    self?.model.selection = newID
+                    self?.reloadNotes()
+                }
+            }
         )
-        let window = NSWindow(contentViewController: NSHostingController(rootView: view))
-        window.title = "笔记目录"
+        let window = MeetingSensitiveWindow(contentViewController: NSHostingController(rootView: view))
+        window.title = L10n.text("笔记目录")
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
         window.minSize = NSSize(width: 490, height: 350)
         window.setContentSize(NSSize(width: 680, height: 460))
@@ -337,46 +348,6 @@ final class NoteLibraryWindow {
         window.setFrameAutosaveName("FloatNotes.NoteLibrary")
         self.window = window
         return window
-    }
-
-    private func beginRename(_ id: String) {
-        guard let window else { return }
-        NoteWindowManager.shared.promptRenameNote(id, attachedTo: window) { [weak self] newID in
-            self?.model.selection = newID
-            self?.reloadNotes()
-        }
-    }
-
-    private func confirmDelete(_ id: String) {
-        guard let window else { return }
-        let directory = NoteStore.shared.root
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "删除「\(id)」？"
-        alert.informativeText = "笔记将移到废纸篓，可以在访达中恢复。"
-        alert.addButton(withTitle: "移到废纸篓")
-        alert.addButton(withTitle: "取消")
-        alert.beginSheetModal(for: window) { [weak self] response in
-            guard response == .alertFirstButtonReturn, NoteStore.shared.root == directory else { return }
-            NoteWindowManager.shared.moveNoteToTrash(id) { result in
-                switch result {
-                case .success:
-                    if self?.model.selection == id { self?.model.selection = nil }
-                    self?.reloadNotes()
-                case .failure(let error):
-                    self?.showError(error, title: "无法删除笔记")
-                }
-            }
-        }
-    }
-
-    private func showError(_ error: Error, title: String) {
-        guard let window else { return }
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = title
-        alert.informativeText = error.localizedDescription
-        alert.beginSheetModal(for: window)
     }
 
     static func preview(of markdown: String) -> String {
@@ -401,6 +372,6 @@ final class NoteLibraryWindow {
             text = (rich.map { String($0.characters) } ?? text).trimmingCharacters(in: .whitespaces)
             if !text.isEmpty { return String(text.prefix(120)) }
         }
-        return "空白笔记"
+        return L10n.text("空白笔记")
     }
 }

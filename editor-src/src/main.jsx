@@ -1,16 +1,20 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
-import { BlockNoteSchema, blockToNode, createBlockSpec, inlineContentToNodes } from "@blocknote/core";
+import { BlockNoteSchema, blockToNode, createBlockSpec, docToBlocks, inlineContentToNodes } from "@blocknote/core";
 import { useCreateBlockNote } from "@blocknote/react";
 import { BlockNoteView } from "@blocknote/mantine";
-import { zh } from "@blocknote/core/locales";
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
+import { editorDictionary, editorLanguage, swatchLabel, t } from "./localization.js";
+import { inlineCalculationExtension } from "./inlineCalcDecoration.js";
 
 import "@blocknote/core/fonts/inter.css";
 import "@blocknote/mantine/style.css";
+
+document.documentElement.lang = editorLanguage;
+document.title = t("editorTitle");
 
 // ── Swift 桥 ────────────────────────────────────────────────
 const post = (msg) => {
@@ -33,8 +37,166 @@ function isBlankTarget(el) {
   return true;
 }
 
+// Publish only known whitespace. The native mouse handler can test these rectangles
+// synchronously without asking WebKit to hit-test the pointer down event.
+function blankDragRects(editor) {
+  const selection = document.getSelection();
+  if (!editor.isEditable || (selection && !selection.isCollapsed) ||
+      !editor._tiptapEditor.state.selection.empty ||
+      document.querySelector(".fn-format-popover")) return [];
+
+  const viewport = window.visualViewport;
+  if (viewport && (viewport.scale !== 1 || viewport.offsetLeft || viewport.offsetTop)) return [];
+  const container = document.querySelector(".bn-container");
+  const root = container?.querySelector(".bn-editor");
+  if (!root) return [];
+  const box = container.getBoundingClientRect();
+  const left = Math.max(0, box.left + container.clientLeft) + 4;
+  const top = Math.max(0, box.top + container.clientTop) + 4;
+  const right = Math.min(window.innerWidth, box.left + container.clientLeft + container.clientWidth) - 14;
+  const bottom = Math.min(window.innerHeight, box.top + container.clientTop + container.clientHeight) - 4;
+  if (left >= right || top >= bottom) return [];
+
+  let regions = [{ left, top, right, bottom }];
+  if (container.scrollHeight > container.clientHeight) {
+    // Momentum scrolling can move a content block into yesterday's whitespace between WebKit messages.
+    // In a scrollable editor only use the gutters, whose horizontal geometry is stable as it scrolls.
+    const bounds = root.getBoundingClientRect();
+    const padding = getComputedStyle(root);
+    regions = [
+      { left, top, right: Math.min(right, bounds.left + parseFloat(padding.paddingLeft) - 2), bottom },
+      { left: Math.max(left, bounds.right - parseFloat(padding.paddingRight) + 2), top, right, bottom },
+    ].filter((area) => area.right - area.left >= 4);
+  }
+
+  // There may be overlays or interaction surfaces outside BlockNote's text spans.
+  // Block out the whole block (including gaps between its inline children).
+  const blockers = document.querySelectorAll(`.bn-block-outer, .bn-block-content,
+    .bn-side-menu, .bn-suggestion-menu, .fn-toolbar, .fn-dock, .fn-format-popover,
+    a, button, input, textarea, select, img, video, iframe, [contenteditable=false],
+    [role=button], [role=link], [role=menu], [role=listbox], [role=toolbar], [role=dialog]`);
+  for (const el of blockers) {
+    const rect = el.getBoundingClientRect();
+    if (!rect.width || !rect.height) continue;
+    regions = regions.flatMap((region) => {
+      const l = Math.max(region.left, rect.left - 2);
+      const t = Math.max(region.top, rect.top - 2);
+      const r = Math.min(region.right, rect.right + 2);
+      const b = Math.min(region.bottom, rect.bottom + 2);
+      if (l >= r || t >= b) return [region];
+      return [
+        { ...region, bottom: t }, { ...region, top: b },
+        { left: region.left, top: t, right: l, bottom: b },
+        { left: r, top: t, right: region.right, bottom: b },
+      ].filter((area) => area.right - area.left >= 4 && area.bottom - area.top >= 4);
+    });
+    if (!regions.length || regions.length > 48) return [];
+  }
+
+  return regions.filter(({ left, top, right, bottom }) =>
+    isBlankTarget(document.elementFromPoint((left + right) / 2, (top + bottom) / 2))
+  ).map(({ left, top, right, bottom }) => ({ x: left, y: top, width: right - left, height: bottom - top }));
+}
+
+function observeBlankDrag(editor, state) {
+  let frame = 0;
+  let hasRegions = false;
+  let isComposing = false;
+  let backingScale;
+
+  const refresh = () => {
+    frame = 0;
+    if (state.suspended) return;
+    if (state.resumeViewport) {
+      const { width, height } = state.resumeViewport;
+      if (Math.abs(window.innerWidth - width) >= 1 || Math.abs(window.innerHeight - height) >= 1) return;
+      state.resumeViewport = null;
+    }
+    const rects = isComposing || state.pendingLoads ? [] : blankDragRects(editor);
+    hasRegions = rects.length > 0;
+    post({ type: "blankDragSnapshot", epoch: state.epoch, width: window.innerWidth,
+      height: window.innerHeight, scale: window.devicePixelRatio, rects });
+  };
+  const invalidate = () => {
+    if (state.suspended) {
+      if (frame) cancelAnimationFrame(frame);
+      frame = 0;
+      // Native already dropped the old snapshot when it suspended the cache.
+      hasRegions = false;
+      return;
+    }
+    if (hasRegions) {
+      hasRegions = false;
+      post({ type: "blankDragInvalidated", epoch: state.epoch });
+    }
+    if (!frame) frame = requestAnimationFrame(refresh);
+  };
+  const trackScale = () => {
+    backingScale?.removeEventListener("change", trackScale);
+    backingScale = matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+    backingScale.addEventListener("change", trackScale);
+    invalidate();
+  };
+  const composition = (event) => {
+    isComposing = event.type === "compositionstart";
+    invalidate();
+  };
+
+  const mutation = new MutationObserver(invalidate);
+  mutation.observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true });
+  const resize = new ResizeObserver(invalidate);
+  resize.observe(document.body);
+  for (const el of document.querySelectorAll(".bn-container, .bn-editor")) resize.observe(el);
+  const domEvents = ["scroll", "selectionchange", "load", "error", "focusin", "focusout"];
+  for (const event of domEvents) document.addEventListener(event, invalidate, true);
+  document.addEventListener("compositionstart", composition, true);
+  document.addEventListener("compositionend", composition, true);
+  window.addEventListener("resize", invalidate);
+  window.visualViewport?.addEventListener("resize", invalidate);
+  window.visualViewport?.addEventListener("scroll", invalidate);
+  document.fonts?.addEventListener("loadingdone", invalidate);
+  editor._tiptapEditor.on("transaction", invalidate);
+  state.invalidate = invalidate;
+  trackScale();
+
+  return () => {
+    mutation.disconnect();
+    resize.disconnect();
+    for (const event of domEvents) document.removeEventListener(event, invalidate, true);
+    document.removeEventListener("compositionstart", composition, true);
+    document.removeEventListener("compositionend", composition, true);
+    window.removeEventListener("resize", invalidate);
+    window.visualViewport?.removeEventListener("resize", invalidate);
+    window.visualViewport?.removeEventListener("scroll", invalidate);
+    document.fonts?.removeEventListener("loadingdone", invalidate);
+    backingScale.removeEventListener("change", trackScale);
+    editor._tiptapEditor.off("transaction", invalidate);
+    if (frame) cancelAnimationFrame(frame);
+    state.invalidate = null;
+  };
+}
+
 const prefersDark = () =>
   window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false;
+
+function paintNotePaper({ background, theme, opacity, reducedTransparency, paperColorHex }) {
+  const dark = theme === "dark";
+  const hasTexture = typeof background === "string" && background !== "none" && /^[a-z0-9-]+$/.test(background);
+  const paperColor = /^#[a-f0-9]{6}$/i.test(paperColorHex) ? paperColorHex : (dark ? "#252830" : "#F7F5F0");
+  const alpha = reducedTransparency ? 1 : clamp(Number.isFinite(opacity) ? opacity : 1, 0.35, 1);
+  const body = document.body;
+  body.classList.add("fn-resolved-paper");
+  body.classList.toggle("fn-has-bg", hasTexture);
+  body.classList.toggle("fn-bg-dark", hasTexture && dark);
+  body.classList.toggle("fn-paper-translucent", alpha < 1);
+  body.classList.toggle("fn-paper-reduced-transparency", !!reducedTransparency);
+  body.dataset.paperTheme = dark ? "dark" : "light";
+  body.style.backgroundImage = "";
+  body.style.setProperty("--fn-paper-color", paperColor);
+  body.style.setProperty("--fn-paper-opacity", String(alpha));
+  body.style.setProperty("--fn-paper-texture", hasTexture ? `url("floatnotes://bg/${background}.jpg")` : "none");
+  document.documentElement.style.colorScheme = dark ? "dark" : "light";
+}
 
 // ── 图片上传（粘贴 / 拖入 / 选择）──────────────────────────
 // 图片不在浏览器里存 base64，而是交给 Swift 落盘到附件目录，
@@ -121,14 +283,7 @@ const editorSchema = BlockNoteSchema.create().extend({
 // 而是导出前把带色片段换成占位符、导出后把占位符换回 HTML 标签。
 // 结构仍然交给 BlockNote；颜色、高亮和它会丢弃的下划线由内联样式保留。
 
-const TEXT_COLORS = [
-  ["red", "红"], ["orange", "橙"], ["yellow", "黄"],
-  ["green", "绿"], ["blue", "蓝"], ["purple", "紫"], ["pink", "粉"], ["gray", "灰"],
-];
-const HIGHLIGHT_COLORS = [
-  ["red", "红"], ["orange", "橙"], ["yellow", "黄"],
-  ["green", "绿"], ["blue", "蓝"], ["purple", "紫"], ["pink", "粉"], ["gray", "灰"],
-];
+const FORMAT_COLORS = ["red", "orange", "yellow", "green", "blue", "purple", "pink", "gray"];
 
 // BlockNote 的颜色是「名字」，别的编辑器只认具体色值，这里做一层映射。
 // 用的是它自己那套配色，肉眼观感一致。
@@ -233,8 +388,8 @@ function expandInlineTokens(md, store, prefix) {
   });
 }
 
-async function serializeMarkdown(editor) {
-  const [doc, store, prefix] = withInlineTokens(editor.document);
+async function serializeMarkdown(editor, blocks = editor.document) {
+  const [doc, store, prefix] = withInlineTokens(blocks);
   const markdown = await editor.blocksToMarkdownLossy(doc);
   return expandInlineTokens(markdown || "", store, prefix);
 }
@@ -246,14 +401,7 @@ async function parseEditorMarkdown(editor, markdown) {
   return blocks;
 }
 
-const AI_ACTIONS = [
-  ["summarize", "提炼要点"],
-  ["rewrite", "润色改写"],
-  ["translate", "中英互译"],
-  ["explain", "解释概念"],
-  ["checklist", "转为待办清单"],
-  ["custom", "自由指令…"],
-];
+const AI_ACTIONS = ["summarize", "rewrite", "translate", "explain", "checklist", "custom"];
 
 function selectedText(editor) {
   const { doc, selection } = editor._tiptapEditor.state;
@@ -342,28 +490,28 @@ function applyInlineTokens(blocks, store, prefix) {
 // 选中文字时，把行内样式、块类型和颜色放在同一套工具栏里。
 
 const INLINE_STYLES = [
-  ["bold", "B", "粗体"], ["italic", "I", "斜体"], ["underline", "U", "下划线"],
-  ["strike", "S", "删除线"], ["code", "</>", "行内代码"],
+  ["bold", "B", t("bold")], ["italic", "I", t("italic")], ["underline", "U", t("underline")],
+  ["strike", "S", t("strike")], ["code", "</>", t("inlineCode")],
 ];
 
 const BLOCK_KINDS = [
-  ["paragraph", "正文"],
-  ["heading", "标题 1", { level: 1 }],
-  ["heading", "标题 2", { level: 2 }],
-  ["heading", "标题 3", { level: 3 }],
-  ["bulletListItem", "无序列表"],
-  ["numberedListItem", "有序列表"],
-  ["checkListItem", "待办"],
-  ["quote", "引用"],
-  ["codeBlock", "代码块"],
+  ["paragraph", t("paragraph")],
+  ["heading", t("heading1"), { level: 1 }],
+  ["heading", t("heading2"), { level: 2 }],
+  ["heading", t("heading3"), { level: 3 }],
+  ["bulletListItem", t("bullets")],
+  ["numberedListItem", t("numbered")],
+  ["checkListItem", t("todos")],
+  ["quote", t("quote")],
+  ["codeBlock", t("codeBlock")],
 ];
 
 const TEXT_STYLE_SLOTS = {
-  body: { label: "正文", short: "正文", size: 16, min: 12, max: 28 },
-  h1: { label: "标题 1", short: "H1", size: 26, min: 16, max: 48 },
-  h2: { label: "标题 2", short: "H2", size: 21, min: 14, max: 40 },
-  h3: { label: "标题 3", short: "H3", size: 18, min: 13, max: 32 },
-  quote: { label: "引用", short: "引用", size: 16, min: 12, max: 28 },
+  body: { label: t("paragraph"), short: t("paragraph"), size: 16, min: 12, max: 28 },
+  h1: { label: t("heading1"), short: "H1", size: 26, min: 16, max: 48 },
+  h2: { label: t("heading2"), short: "H2", size: 21, min: 14, max: 40 },
+  h3: { label: t("heading3"), short: "H3", size: 18, min: 13, max: 32 },
+  quote: { label: t("quote"), short: t("quote"), size: 16, min: 12, max: 28 },
 };
 const DEFAULT_FONT_CSS = '-apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
 const DEFAULT_TEXT_STYLES = {
@@ -493,8 +641,8 @@ function FormatPopover({ kind, anchor, dark, toolbarPosition, popoverRef, childr
   const variant = isColor ? " fn-format-palette"
     : kind === "typography" ? " fn-format-typography fn-text-style-panel" : "";
   const label = {
-    textColor: "字色选项", backgroundColor: "高亮选项", block: "段落字样选项",
-    language: "代码语言选项", typography: "字体与字号", ai: "选字 AI 指令",
+    textColor: t("textColorOptions"), backgroundColor: t("highlightOptions"), block: t("paragraphOptions"),
+    language: t("codeLanguageOptions"), typography: t("typography"), ai: t("aiActions"),
   }[kind];
 
   return createPortal(
@@ -523,10 +671,10 @@ function FontSizeStepper({ slot, appearance, editable, onChange }) {
   const max = appearance.maxSize ?? TEXT_STYLE_SLOTS[slot].max;
   return (
     <div className="fn-format-stepper">
-      <button type="button" className="fn-format-button" aria-label="减小字号" title="减小字号"
+      <button type="button" className="fn-format-button" aria-label={t("decreaseFont")} title={t("decreaseFont")}
               disabled={!editable || size <= min} onClick={() => onChange({ step: -1 })}>−</button>
-      <output className="fn-format-size" title={inheritsSize ? "继承默认字号" : "当前样式字号"}>{size}pt</output>
-      <button type="button" className="fn-format-button" aria-label="增大字号" title="增大字号"
+      <output className="fn-format-size" title={inheritsSize ? t("inheritedSize") : t("ownSize")}>{size}pt</output>
+      <button type="button" className="fn-format-button" aria-label={t("increaseFont")} title={t("increaseFont")}
               disabled={!editable || size >= max} onClick={() => onChange({ step: 1 })}>+</button>
     </div>
   );
@@ -534,8 +682,7 @@ function FontSizeStepper({ slot, appearance, editable, onChange }) {
 
 function FormatPalette({ kind, active, onSelect }) {
   const text = kind === "textColor";
-  const title = text ? "字色" : "高亮";
-  const colors = text ? TEXT_COLORS : HIGHLIGHT_COLORS;
+  const title = text ? t("textColor") : t("highlight");
   const palette = text ? COLOR_HEX : HIGHLIGHT_HEX;
   const current = active[kind] ?? "default";
 
@@ -544,11 +691,11 @@ function FormatPalette({ kind, active, onSelect }) {
       <div className="fn-format-palette-head">
         <span>{title}</span>
         <button type="button" className="fn-format-reset" aria-pressed={current === "default"}
-                onClick={() => onSelect("default")}>恢复默认</button>
+                onClick={() => onSelect("default")}>{t("reset")}</button>
       </div>
       <div className="fn-format-swatches">
-        {colors.map(([name, label]) => {
-          const accessibleLabel = (text ? "文字" : "高亮") + label;
+        {FORMAT_COLORS.map((name) => {
+          const accessibleLabel = swatchLabel(text ? "textSwatch" : "highlightSwatch", name);
           return (
             <button key={name} type="button" className="fn-format-swatch"
                     aria-label={accessibleLabel} aria-pressed={current === name} title={accessibleLabel}
@@ -567,7 +714,7 @@ function TextStylePanel({ slot, showCodeHint, textStyles, editable, onSelectSlot
 
   return (
     <>
-      <div className="fn-style-slots" role="group" aria-label="段落样式">
+      <div className="fn-style-slots" role="group" aria-label={t("styleSlots")}>
         {Object.entries(TEXT_STYLE_SLOTS).map(([id, item]) => (
           <button key={id} type="button" className="fn-style-slot fn-format-button" data-slot={id}
                   aria-label={item.label} aria-pressed={slot === id} onClick={() => {
@@ -579,38 +726,38 @@ function TextStylePanel({ slot, showCodeHint, textStyles, editable, onSelectSlot
         ))}
       </div>
       <div className="fn-style-scope" role="status">
-        {promoted ? "已设为全部笔记默认"
-          : showCodeHint ? "代码块保持等宽字体" : `同步修改本篇全部「${label}」`}
+        {promoted ? t("promoted")
+          : showCodeHint ? t("monospaceHint") : t("applyStyle", { style: label })}
       </div>
       <div className="fn-style-controls">
         <div className="fn-format-size-row">
-          <span>字号</span>
+          <span>{t("fontSize")}</span>
           <FontSizeStepper slot={slot} appearance={appearance} editable={editable} onChange={onChange} />
         </div>
-        <div className="fn-style-marks" role="group" aria-label="样式字形">
+        <div className="fn-style-marks" role="group" aria-label={t("styleMarks")}>
           <button type="button" className="fn-format-button fn-format-mark" data-style="bold"
-                  aria-label="样式加粗" title="样式加粗" aria-pressed={appearance.bold}
+                  aria-label={t("styleBold")} title={t("styleBold")} aria-pressed={appearance.bold}
                   disabled={!editable} onClick={() => onChange({ bold: !appearance.bold })}>B</button>
           <button type="button" className="fn-format-button fn-format-mark" data-style="italic"
-                  aria-label="样式斜体" title="样式斜体" aria-pressed={appearance.italic}
+                  aria-label={t("styleItalic")} title={t("styleItalic")} aria-pressed={appearance.italic}
                   disabled={!editable} onClick={() => onChange({ italic: !appearance.italic })}>I</button>
         </div>
       </div>
-      <div className="fn-style-colors" role="group" aria-label="样式字色">
-        <button type="button" className="fn-style-default fn-format-button" aria-label="样式字色默认"
-                title="样式字色默认" aria-pressed={appearance.color === "default"}
-                disabled={!editable} onClick={() => onChange({ color: "default" })}>默认</button>
+      <div className="fn-style-colors" role="group" aria-label={t("styleColor")}>
+        <button type="button" className="fn-style-default fn-format-button" aria-label={t("defaultStyleColor")}
+                title={t("defaultStyleColor")} aria-pressed={appearance.color === "default"}
+                disabled={!editable} onClick={() => onChange({ color: "default" })}>{t("default")}</button>
         <div className="fn-format-swatches">
-          {TEXT_COLORS.map(([name, nameLabel]) => (
+          {FORMAT_COLORS.map((name) => (
             <button key={name} type="button" className="fn-format-swatch"
-                    aria-label={`样式${nameLabel}`} title={`样式${nameLabel}`}
+                    aria-label={swatchLabel("styleSwatch", name)} title={swatchLabel("styleSwatch", name)}
                     aria-pressed={appearance.color === name} style={{ "--swatch": COLOR_HEX[name] }}
                     disabled={!editable} onClick={() => onChange({ color: name })} />
           ))}
         </div>
       </div>
       <div className="fn-format-options">
-        <FormatOption label="跟随全局" fontId="global" selected={appearance.inheritsFamily}
+        <FormatOption label={t("inherit")} fontId="global" selected={appearance.inheritsFamily}
                       onClick={() => onChange({ family: "global" })} />
         {textStyles.fonts.map(({ id, label, css }) => (
           <FormatOption key={id} label={label} fontId={id} css={css}
@@ -620,13 +767,13 @@ function TextStylePanel({ slot, showCodeHint, textStyles, editable, onSelectSlot
       </div>
       <div className="fn-style-actions fn-format-popover-footer">
         <button type="button" className="fn-format-option" disabled={!editable} onClick={onReset}>
-          还原「{label}」默认
+          {t("resetStyle", { style: label })}
         </button>
         <button type="button" className="fn-format-option" disabled={!editable} onClick={() => {
           onPromote();
           setPromoted(true);
-        }}>设为全部笔记默认</button>
-        {onPin && <button type="button" className="fn-format-option" onClick={onPin}>固定顶部格式栏</button>}
+        }}>{t("promote")}</button>
+        {onPin && <button type="button" className="fn-format-option" onClick={onPin}>{t("pinToolbar")}</button>}
       </div>
     </>
   );
@@ -701,8 +848,8 @@ function FormatToolbar({ editor, dark, textStyles, onTextStyleChange, selection,
   const activeKind = BLOCK_KINDS.find(([kind, , props]) => blockMatches(block, kind, props));
   const cursorSlot = styleSlotForBlock(block);
   const cursorStyle = textStyles.styles[cursorSlot];
-  const fontLabel = code ? "等宽"
-    : textStyles.fonts.find(({ id }) => id === cursorStyle?.family)?.label ?? "字体";
+  const fontLabel = code ? t("monospace")
+    : textStyles.fonts.find(({ id }) => id === cursorStyle?.family)?.label ?? t("font");
   const formatDisabled = !editable || code;
 
   const apply = (action) => {
@@ -736,24 +883,24 @@ function FormatToolbar({ editor, dark, textStyles, onTextStyleChange, selection,
   return (
     <div ref={toolbarRef} className={(floating ? "fn-toolbar" : "fn-dock")
          + (dark ? " dark" : "") + (aiEnabled ? " has-ai" : "")}
-         role="toolbar" aria-label={floating ? "文字格式" : "字样与格式"}
+         role="toolbar" aria-label={floating ? t("selectionFormat") : t("dockFormat")}
          style={floating ? position ?? { visibility: "hidden", left: 0, top: 0 } : undefined}
          onMouseDown={(event) => event.preventDefault()}>
       <div className="fn-format-row">
-        <div className="fn-format-group" data-group="paragraph" role="group" aria-label="段落">
-          {trigger("block", "段落字样", activeKind?.[1] ?? "正文", { className: " fn-format-block" })}
-          {language && trigger("language", "代码语言", floating ? "语言" : language, { className: " fn-format-language" })}
+        <div className="fn-format-group" data-group="paragraph" role="group" aria-label={t("paragraphs")}>
+          {trigger("block", t("paragraphStyle"), activeKind?.[1] ?? t("paragraph"), { className: " fn-format-block" })}
+          {language && trigger("language", t("codeLanguage"), floating ? t("language") : language, { className: " fn-format-language" })}
         </div>
         {separator("paragraph")}
         {!floating && <>
-          <div className="fn-format-group" data-group="typography" role="group" aria-label="字体与字号">
-            {trigger("typography", "字体", fontLabel)}
+          <div className="fn-format-group" data-group="typography" role="group" aria-label={t("typography")}>
+            {trigger("typography", t("font"), fontLabel)}
             {cursorStyle && <FontSizeStepper slot={cursorSlot} appearance={cursorStyle} editable={editable}
                                             onChange={(style) => onTextStyleChange({ slot: cursorSlot, style })} />}
           </div>
           {separator("typography")}
         </>}
-        <div className="fn-format-group" data-group="marks" role="group" aria-label="文字样式">
+        <div className="fn-format-group" data-group="marks" role="group" aria-label={t("textStyles")}>
           {INLINE_STYLES.map(([style, label, title]) => (
             <button key={style} type="button" className="fn-format-button fn-format-mark" data-style={style}
                     aria-label={title} aria-pressed={!!active[style]} title={title}
@@ -763,11 +910,11 @@ function FormatToolbar({ editor, dark, textStyles, onTextStyleChange, selection,
           ))}
         </div>
         {separator("marks")}
-        <div className="fn-format-group" data-group="colors" role="group" aria-label="字色与高亮">
-          {trigger("textColor", "字色", <span className="fn-format-text-icon" aria-hidden="true"
+        <div className="fn-format-group" data-group="colors" role="group" aria-label={t("colors")}>
+          {trigger("textColor", t("textColor"), <span className="fn-format-text-icon" aria-hidden="true"
                                             style={{ "--sample": COLOR_HEX[active.textColor] }}>A</span>,
                    { disabled: formatDisabled })}
-          {trigger("backgroundColor", "高亮",
+          {trigger("backgroundColor", t("highlight"),
                    <span className={"fn-format-highlight-icon" + (HIGHLIGHT_HEX[active.backgroundColor] ? " has-color" : "")}
                          aria-hidden="true" style={{ "--sample": HIGHLIGHT_HEX[active.backgroundColor] }}>a</span>,
                    { disabled: formatDisabled })}
@@ -775,13 +922,13 @@ function FormatToolbar({ editor, dark, textStyles, onTextStyleChange, selection,
         {floating && <>
           {separator("colors")}
           <div className="fn-format-group">
-            {trigger("typography", "字体与字号", "Aa")}
+            {trigger("typography", t("typography"), "Aa")}
           </div>
         </>}
         {aiEnabled && <>
           {separator("ai-entry")}
           <div className="fn-format-group" data-group="ai" role="group" aria-label="AI">
-            {trigger("ai", "选字 AI", "✨ AI", {
+            {trigger("ai", t("askSelection"), "✨ AI", {
               className: " fn-format-ai", disabled: !context.hasSelection,
             })}
           </div>
@@ -830,8 +977,8 @@ function FormatToolbar({ editor, dark, textStyles, onTextStyleChange, selection,
           )}
           {aiEnabled && menu.kind === "ai" && (
             <div className="fn-format-options">
-              {AI_ACTIONS.map(([id, label]) => (
-                <FormatOption key={id} label={label} onClick={() => {
+              {AI_ACTIONS.map((id) => (
+                <FormatOption key={id} label={t(id)} onClick={() => {
                   const rect = menu.anchor.getBoundingClientRect();
                   setMenu(null);
                   onAskAI(id, rect);
@@ -895,11 +1042,13 @@ function App() {
   // "auto" | "light" | "dark" —— Swift 可以通过 window.FloatNotes.setTheme() 覆盖
   const [themeMode, setThemeMode] = useState("auto");
   const dark = themeMode === "auto" ? systemDark : themeMode === "dark";
+  const resolvedPaper = useRef(null);
   const [formatBarVisible, setFormatBarVisible] = useState(false);
   const [aiEnabled, setAIEnabled] = useState(false);
   const aiEnabledRef = useRef(false);
   const selectionSnapshot = useRef(null);
   const selectionSequence = useRef(0);
+  const plannedAI = useRef(null);
   const [textStyles, setTextStyles] = useState(DEFAULT_TEXT_STYLES);
   const currentTextStyles = useRef(DEFAULT_TEXT_STYLES);
   const pendingSizes = useRef({});
@@ -907,13 +1056,20 @@ function App() {
   const postedRevision = useRef(0);
   const loading = useRef(false);
   const loadInFlight = useRef(Promise.resolve());
+  const blankDrag = useRef({ epoch: 0, pendingLoads: 0, invalidate: null, suspended: false, resumeViewport: null });
 
   const editor = useCreateBlockNote({
-    dictionary: zh,
+    dictionary: editorDictionary,
+    placeholders: { default: t("placeholder"), emptyDocument: t("placeholder") },
     schema: editorSchema,
+    extensions: [() => inlineCalculationExtension({
+      locale: editorLanguage,
+      buttonLabel: (value) => t("insertCalculationResult", { value }),
+      canMaterialize: () => !loading.current && blankDrag.current.pendingLoads === 0,
+    })],
     uploadFile: async (file) => {
       const name = await requestUpload(file);
-      if (!name) throw new Error("图片保存失败");
+      if (!name) throw new Error(t("saveImageFailed"));
       return `floatnotes://media/${name}`;
     },
   });
@@ -947,17 +1103,41 @@ function App() {
     syncTextStyles({ styles, fonts: value.fonts ?? [] });
   }, [syncTextStyles]);
 
-  function askSelectionAI(preset, rect) {
-    if (!aiEnabledRef.current || !editor.isEditable) return;
-    const text = selectedText(editor);
-    if (!text) return;
+  function editorDOMSelection() {
+    const selection = document.getSelection();
+    if (!selection?.rangeCount || selection.isCollapsed) return null;
+    const range = selection.getRangeAt(0);
+    const root = document.querySelector(".bn-editor");
+    if (!root?.contains(range.commonAncestorContainer)) return null;
+    try {
+      const view = editor._tiptapEditor.view;
+      return {
+        from: view.posAtDOM(range.startContainer, range.startOffset),
+        to: view.posAtDOM(range.endContainer, range.endOffset),
+        rect: range.getBoundingClientRect(),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function askSelectionAI(preset, rect, range) {
+    if (!aiEnabledRef.current || !editor.isEditable) return false;
     const { doc, selection } = editor._tiptapEditor.state;
-    const { from, to } = selection;
-    const blockId = editor.getSelection()?.blocks?.at(-1)?.id ?? getCursorBlock(editor)?.id;
+    const { from, to } = range ?? selection;
+    if (from >= to) return false;
+    const text = doc.textBetween(from, to, "\n").trim();
+    if (!text) return false;
+    const end = doc.resolve(to);
+    let blockId;
+    for (let depth = end.depth; depth > 0 && !blockId; depth--) {
+      blockId = end.node(depth).attrs.id;
+    }
     const token = crypto.randomUUID?.() ?? `${Date.now()}-${++selectionSequence.current}`;
     selectionSnapshot.current = { token, doc, from, to, blockId };
-    post({ type: "askSelectionAI", token, preset, text,
-      rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } });
+    const anchor = rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height } : null;
+    post({ type: "askSelectionAI", token, preset, text, rect: anchor });
+    return true;
   }
 
   const emitChange = useCallback(async () => {
@@ -977,20 +1157,41 @@ function App() {
     }
   }, [editor]);
 
+  useLayoutEffect(() => observeBlankDrag(editor, blankDrag.current), [editor]);
+
   // 暴露给 Swift 调用的 API
   useEffect(() => {
     window.FloatNotes = {
+      invalidateBlankDrag(epoch) {
+        if (!Number.isSafeInteger(epoch) || epoch < blankDrag.current.epoch) return;
+        blankDrag.current.epoch = epoch;
+        blankDrag.current.invalidate?.();
+      },
+      setBlankDragSuspended(suspended, epoch, width, height) {
+        const state = blankDrag.current;
+        if (!Number.isSafeInteger(epoch) || epoch < state.epoch) return;
+        state.epoch = epoch;
+        state.suspended = suspended;
+        state.resumeViewport = !suspended && width > 0 && height > 0 ? { width, height } : null;
+        state.invalidate?.();
+      },
       load(markdown) {
-        if (!markdown?.trim()) return;
+        if (typeof markdown !== "string") return;
+        blankDrag.current.pendingLoads++;
+        blankDrag.current.invalidate?.();
         loadInFlight.current = loadInFlight.current.then(async () => {
           try {
             // 还原样式后再更新编辑器，避免自动保存中间的占位符。
-            const blocks = await parseEditorMarkdown(editor, markdown);
+            const blocks = markdown.trim() ? await parseEditorMarkdown(editor, markdown) : [{ type: "paragraph" }];
             if (blocks?.length) {
               // 读取磁盘不是本地编辑，不应触发回写或标成待保存。
               loading.current = true;
               try {
-                editor.replaceBlocks(editor.document, blocks);
+                editor.transact((tr) => {
+                  tr.setMeta("addToHistory", false);
+                  editor.replaceBlocks(editor.document, blocks);
+                });
+                postedRevision.current = saveRevision.current;
               } finally {
                 loading.current = false;
               }
@@ -998,6 +1199,9 @@ function App() {
             }
           } catch (e) {
             log("载入失败: " + e);
+          } finally {
+            blankDrag.current.pendingLoads--;
+            blankDrag.current.invalidate?.();
           }
         });
         return loadInFlight.current;
@@ -1010,6 +1214,24 @@ function App() {
         if (!enabled) selectionSnapshot.current = null;
         setAIEnabled(Boolean(enabled));
       },
+      askSelectedText() {
+        const range = editorDOMSelection();
+        return range ? askSelectionAI("custom", range.rect, range) : false;
+      },
+      recordMultimodalSelection() {
+        if (!aiEnabledRef.current || !editor.isEditable || plannedAI.current) return null;
+        const range = editorDOMSelection();
+        if (!range) return null;
+        const { doc } = editor._tiptapEditor.state;
+        const { from, to } = range;
+        if (from >= to || !doc.textBetween(from, to, "\n").trim()) return null;
+        const end = doc.resolve(to);
+        let blockId;
+        for (let depth = end.depth; depth > 0 && !blockId; depth--) blockId = end.node(depth).attrs.id;
+        const token = crypto.randomUUID?.() ?? `${Date.now()}-${++selectionSequence.current}`;
+        selectionSnapshot.current = { token, doc, from, to, blockId };
+        return { token };
+      },
       async readForAI() {
         await Promise.all(activeUploads);
         await loadInFlight.current;
@@ -1020,25 +1242,38 @@ function App() {
         }
         return { status: "disabled" };
       },
-      async applyAIResult(markdown, placement, token, expiresAt) {
+      async planAIResult(markdown, placement, token, operationID, expiresAt, requireLiveSelection = false) {
         const tiptap = editor._tiptapEditor;
         const target = token ? selectionSnapshot.current : null;
-        const valid = () => !token || (target && selectionSnapshot.current === target
-          && target.token === token && tiptap.state.doc === target.doc);
-        if (!aiEnabledRef.current || !editor.isEditable) return { status: "disabled" };
+        const valid = () => {
+          if (!token) return !requireLiveSelection;
+          if (!target || selectionSnapshot.current !== target || target.token !== token || tiptap.state.doc !== target.doc) return false;
+          if (!requireLiveSelection) return true;
+          const activeRange = editorDOMSelection();
+          return activeRange?.from === target.from && activeRange?.to === target.to;
+        };
+        if (!aiEnabledRef.current || !editor.isEditable || plannedAI.current) return { status: "disabled" };
         if (!valid()) return { status: "stale" };
+        await Promise.all(activeUploads);
         await loadInFlight.current;
+        const baseDoc = tiptap.state.doc;
         const fenced = /^\s*```(?:markdown|md)[ \t]*\r?\n([\s\S]+?)\r?\n```\s*$/i.exec(markdown);
         const content = (fenced?.[1] ?? markdown).trim();
         if (!content) return { status: "empty" };
         const blocks = await parseEditorMarkdown(editor, content);
         if (!aiEnabledRef.current || !editor.isEditable) return { status: "disabled" };
         if (Date.now() >= expiresAt) return { status: "error" };
-        if (!valid()) return { status: "stale" };
+        if (!valid() || baseDoc !== tiptap.state.doc) return { status: "stale" };
         if (!blocks.length) return { status: "empty" };
 
+        const { doc, tr } = tiptap.state;
+        const ids = [];
+        const nodes = () => blocks.map((block) => {
+          const node = blockToNode(block, editor.pmSchema);
+          if (node.attrs.id) ids.push(node.attrs.id);
+          return node;
+        });
         if (placement === "replace" && target) {
-          const { doc, tr } = tiptap.state;
           const { from, to } = target;
           const first = doc.resolve(from);
           const last = doc.resolve(to);
@@ -1047,23 +1282,59 @@ function App() {
           } else {
             const inline = first.sameParent(last) && blocks.length === 1 &&
               blocks[0].type === "paragraph" && !blocks[0].children.length;
-            const nodes = inline ? inlineContentToNodes(blocks[0].content, editor.pmSchema)
-              : blocks.map((block) => blockToNode(block, editor.pmSchema));
+            const replacementNodes = inline ? inlineContentToNodes(blocks[0].content, editor.pmSchema) : nodes();
             // 结构化回答使用完整块，避免剪贴板的开放切片把待办首项并入所选段落。
-            tr.replaceWith(from, to, nodes);
+            tr.replaceWith(from, to, replacementNodes);
           }
-          if (!tr.docChanged) return { status: "empty" };
-          tiptap.view.dispatch(tr);
         } else if (placement === "below" && target?.blockId) {
-          editor.insertBlocks(blocks, target.blockId, "after");
+          let destination = null;
+          doc.descendants((node, pos) => {
+            if (node.type.name === "blockContainer" && node.attrs.id === target.blockId) {
+              destination = pos + node.nodeSize;
+              return false;
+            }
+          });
+          if (destination === null) return { status: "stale" };
+          tr.insert(destination, nodes());
         } else if (!target && (placement === "start" || placement === "end")) {
-          const reference = placement === "start" ? editor.document[0] : editor.document.at(-1);
-          if (!reference) return { status: "empty" };
-          editor.insertBlocks(blocks, reference, placement === "start" ? "before" : "after");
+          if (!doc.firstChild) return { status: "empty" };
+          tr.insert(placement === "start" ? 1 : 1 + doc.firstChild.content.size, nodes());
         } else {
           return { status: "stale" };
         }
-        return { status: "ok" };
+        if (!tr.docChanged) return { status: "empty" };
+        const before = await serializeMarkdown(editor, docToBlocks(doc, editor.pmSchema));
+        const after = await serializeMarkdown(editor, docToBlocks(tr.doc, editor.pmSchema));
+        if (!aiEnabledRef.current || !editor.isEditable || plannedAI.current ||
+            !valid() || doc !== tiptap.state.doc || Date.now() >= expiresAt) return { status: "stale" };
+        if (before === after) return { status: "empty" };
+        const unposted = postedRevision.current !== saveRevision.current;
+        plannedAI.current = { operationID, doc, tr };
+        tiptap.setEditable(false, false);
+        return { status: "ok", before, after, unposted, blockID: target?.blockId ?? ids[0] ?? operationID };
+      },
+      finishAIResult(operationID, commit) {
+        const plan = plannedAI.current;
+        if (!plan || plan.operationID !== operationID) return false;
+        plannedAI.current = null;
+        const tiptap = editor._tiptapEditor;
+        try {
+          if (!commit) return true;
+          if (plan.doc !== tiptap.state.doc) return false;
+          // The persistent operation is the sole owner of AI undo. Ordinary
+          // editor history still sees and maps subsequent hand edits.
+          plan.tr.setMeta("addToHistory", false).setMeta("floatnotesOperation", operationID);
+          loading.current = true;
+          try {
+            tiptap.view.dispatch(plan.tr);
+            postedRevision.current = saveRevision.current;
+          } finally {
+            loading.current = false;
+          }
+          return true;
+        } finally {
+          tiptap.setEditable(true, false);
+        }
       },
       async flushForClose() {
         // 上传中的图片会在 Swift 回传文件名后写进文档。
@@ -1100,9 +1371,21 @@ function App() {
       setTextStyles(value) {
         if (value) receiveTextStyles(value);
       },
+      setNoteAppearance(appearance) {
+        if (appearance?.theme !== "light" && appearance?.theme !== "dark") return;
+        resolvedPaper.current = appearance;
+        paintNotePaper(appearance);
+        setThemeMode(appearance.theme);
+      },
       // 笔记背景图。key 是 BackgroundCatalog 里的文件名（不含扩展名），
       // "none" 表示不要背景。isDark 决定用深护罩还是浅护罩。
       setBackground(key, isDark) {
+        if (resolvedPaper.current) {
+          // Legacy demo/selftest entry point; production note panels pass a single resolved value.
+          this.setNoteAppearance({ ...resolvedPaper.current, background: key || "none",
+            theme: key && key !== "none" ? (isDark ? "dark" : "light") : resolvedPaper.current.theme });
+          return;
+        }
         const body = document.body;
         if (!key || key === "none") {
           body.classList.remove("fn-has-bg", "fn-bg-dark");
@@ -1263,11 +1546,11 @@ function App() {
       },
       // 自检用：当前背景状态
       _bgState() {
-        const cs = getComputedStyle(document.body);
+        const cs = getComputedStyle(document.body, resolvedPaper.current ? "::before" : null);
         return JSON.stringify({
           hasClass: document.body.classList.contains("fn-has-bg"),
           isDark: document.body.classList.contains("fn-bg-dark"),
-          bg: cs.backgroundImage.slice(0, 80),
+          bg: resolvedPaper.current ? cs.getPropertyValue("--fn-paper-texture").trim() : cs.backgroundImage.slice(0, 80),
         });
       },
       isBlankAt(x, y) {
@@ -1320,9 +1603,9 @@ function App() {
           out.ourToolbarShownOnDomSelection = !!toolbar();
           out.ourToolbarButtons = toolbar()?.querySelectorAll("button").length ?? 0;
           out.bnToolbarFoundOnDomSelection = !!document.querySelector(".bn-formatting-toolbar");
-          out.codeLanguageRowOnParagraph = !!button("代码语言");
+          out.codeLanguageRowOnParagraph = !!button(t("codeLanguage"));
           if (out.ourToolbarShownOnDomSelection) {
-            button("字体与字号")?.click();
+            button(t("typography"))?.click();
             await wait(60);
             out.textStyleSlotOnParagraph = popover()?.querySelector(".fn-style-slot[aria-pressed='true']")?.dataset.slot;
             popover()?.querySelector(".fn-style-slot[data-slot='h2']")?.click();
@@ -1330,18 +1613,18 @@ function App() {
             out.textStyleSlotSwitch = popover()?.querySelector(".fn-style-slot[aria-pressed='true']")?.dataset.slot;
             window.dispatchEvent(new Event("fn-dismiss-format-menu"));
             await wait(60);
-            if (adjacentText) button("粗体")?.click();
-            await choose("字色", "文字红");
+            if (adjacentText) button(t("bold"))?.click();
+            await choose(t("textColor"), swatchLabel("textSwatch", "red"));
             out.clickRedApplied = editor.getActiveStyles().textColor === "red";
-            await choose("高亮", "高亮黄");
+            await choose(t("highlight"), swatchLabel("highlightSwatch", "yellow"));
             out.clickHighlightChanged = editor.getActiveStyles().backgroundColor === "yellow";
           }
           if (adjacentText && await select("paragraph", adjacentText)) {
-            await choose("高亮", "高亮绿");
+            await choose(t("highlight"), swatchLabel("highlightSwatch", "green"));
           }
           if (await select("codeBlock")) {
-            out.codeLanguageRowOnCodeBlock = !!button("代码语言");
-            await choose("代码语言", "python");
+            out.codeLanguageRowOnCodeBlock = !!button(t("codeLanguage"));
+            await choose(t("codeLanguage"), "python");
             out.codeLangSet = !!document.querySelector('[data-content-type="codeBlock"][data-language="python"]');
           }
         } catch (e) {

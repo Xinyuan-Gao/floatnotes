@@ -78,6 +78,9 @@ enum Key {
     static let b: UInt32 = UInt32(kVK_ANSI_B)
     static let a: UInt32 = UInt32(kVK_ANSI_A)
     static let i: UInt32 = UInt32(kVK_ANSI_I)
+    static let period: UInt32 = UInt32(kVK_ANSI_Period)
+    static let slash: UInt32 = UInt32(kVK_ANSI_Slash)
+    static let cmdOptionControl: UInt32 = UInt32(cmdKey | optionKey | controlKey)
 
     static let cmdOption: UInt32 = UInt32(cmdKey | optionKey)
     static let cmdOptionShift: UInt32 = UInt32(cmdKey | optionKey | shiftKey)

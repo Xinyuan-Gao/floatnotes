@@ -5,7 +5,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     private var ballPanel: FloatingBallPanel?
     private var ballView: FloatingBallView?
+    private var preferredBallFrame: CGRect?
+    private var edgeHotKeys: [GlobalHotKey] = []
     private var hotKeys: [GlobalHotKey] = []
+    private var ballGlobalHotKey: GlobalHotKey?
+    private var failedGlobalKeys: [String] = []
+    private var failedBallGlobalKey: String?
     private var watcher: NoteWatcher?
     private weak var launcherMenu: NSMenu?
     private var launcherCaptureSource: SelectionCapture.Source?
@@ -29,10 +34,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private var captureActionTitle: String {
-        Settings.shared.captureToDailyNote ? "划词存入今日笔记" : "划词新建笔记"
+        Settings.shared.captureToDailyNote ? L10n.text("划词存入今日笔记") : L10n.text("划词新建笔记")
     }
 
     private var isSelfTest = false
+    private var restartAfterTermination = false
 
     // MARK: - 主菜单
     //
@@ -59,43 +65,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
         appItem.submenu = appMenu
-        appMenu.addItem(item("关于悬浮笔记", "orderFrontStandardAboutPanel:", ""))
-        let library = NSMenuItem(title: "笔记目录", symbol: "folder", action: #selector(openNoteLibrary))
+        let about = NSMenuItem(title: L10n.text("关于悬页"), action: #selector(showAbout), keyEquivalent: "")
+        about.target = self
+        appMenu.addItem(about)
+        let library = NSMenuItem(title: L10n.text("笔记目录"), symbol: "folder", action: #selector(openNoteLibrary))
         library.target = self
         appMenu.addItem(library)
-        let settings = NSMenuItem(title: "设置…", symbol: "gearshape", action: #selector(openSettings), keyEquivalent: ",")
+        let settings = NSMenuItem(title: L10n.text("设置…"), symbol: "gearshape", action: #selector(openSettings), keyEquivalent: ",")
         settings.target = self
         appMenu.addItem(settings)
+        let ball = NSMenuItem(title: L10n.text("显示 / 隐藏悬浮球"), action: #selector(toggleFloatingBall), keyEquivalent: "")
+        ball.target = self
+        appMenu.addItem(ball)
         appMenu.addItem(.separator())
-        appMenu.addItem(item("隐藏悬浮笔记", "hide:", "h"))
+        appMenu.addItem(item(L10n.text("隐藏悬页"), "hide:", "h"))
         appMenu.addItem(.separator())
-        appMenu.addItem(item("退出悬浮笔记", "terminate:", "q"))
+        appMenu.addItem(item(L10n.text("退出悬页"), "terminate:", "q"))
         main.addItem(appItem)
 
         // ── 编辑菜单（关键：剪贴板快捷键的入口）──
         let editItem = NSMenuItem()
-        let editMenu = NSMenu(title: "编辑")
+        let editMenu = NSMenu(title: L10n.text("编辑"))
         editItem.submenu = editMenu
-        editMenu.addItem(item("撤销", "undo:", "z"))
-        editMenu.addItem(item("重做", "redo:", "z", [.command, .shift]))
+        editMenu.addItem(item(L10n.text("撤销"), "undo:", "z"))
+        editMenu.addItem(item(L10n.text("重做"), "redo:", "z", [.command, .shift]))
         editMenu.addItem(.separator())
-        editMenu.addItem(item("剪切", "cut:", "x"))
-        editMenu.addItem(item("复制", "copy:", "c"))
-        editMenu.addItem(item("粘贴", "paste:", "v"))
-        editMenu.addItem(item("删除", "delete:", ""))
+        editMenu.addItem(item(L10n.text("剪切"), "cut:", "x"))
+        editMenu.addItem(item(L10n.text("复制"), "copy:", "c"))
+        editMenu.addItem(item(L10n.text("粘贴"), "paste:", "v"))
+        editMenu.addItem(item(L10n.text("删除"), "delete:", ""))
         editMenu.addItem(.separator())
-        editMenu.addItem(item("全选", "selectAll:", "a"))
+        editMenu.addItem(item(L10n.text("全选"), "selectAll:", "a"))
         main.addItem(editItem)
 
         // ── 窗口菜单 ──
         let winItem = NSMenuItem()
-        let winMenu = NSMenu(title: "窗口")
+        let winMenu = NSMenu(title: L10n.text("窗口"))
         winItem.submenu = winMenu
-        winMenu.addItem(item("最小化", "performMiniaturize:", "m"))
-        winMenu.addItem(item("关闭", "performClose:", "w"))
+        winMenu.addItem(item(L10n.text("最小化"), "performMiniaturize:", "m"))
+        winMenu.addItem(item(L10n.text("关闭"), "performClose:", "w"))
         main.addItem(winItem)
 
         NSApp.mainMenu = main
+    }
+
+    @objc private func showAbout() {
+        NSApp.orderFrontStandardAboutPanel(options: [.applicationName: "悬页 (XuanPage)"])
     }
 
     // MARK: - 生命周期
@@ -298,8 +313,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NoteStore.shared.onWriteError?(pending)
         }
 
+        NoteStore.shared.onConflict = { record in
+            CaptureToast.shared.show(L10n.text("检测到外部修改 · 查看恢复副本"), accent: .systemOrange) {
+                LibraryOperations.shared.showSaveConflict(record)
+            }
+        }
+        LibraryOperations.shared.startLifecycle()
         setupStatusItem()
+        TeleprompterCoordinator.shared.start(cancelOrdinaryPresentation: { [weak self] in
+            self?.statusItem?.menu?.cancelTrackingWithoutAnimation()
+            self?.statusItem?.menu?.removeAllItems()
+            self?.launcherMenu?.cancelTrackingWithoutAnimation()
+            self?.launcherMenu?.removeAllItems()
+            self?.launcherCaptureSource = nil
+        }, refreshOrdinaryPresentation: { [weak self] in self?.applyBallSettings() })
         setupFloatingBall()
+        EdgeTabs.shared.start(onLauncher: { [weak self] view in self?.showLauncherMenu(anchor: view) },
+                              onIndependentLayout: { [weak self] in self?.layoutIndependentBall() })
+        if let mode = EdgeTabs.shared.preferences?.ballMode,
+           Settings.shared.showFloatingBall != (mode != .hidden) {
+            Settings.shared.showFloatingBall = mode != .hidden
+        }
+        applyBallSettings()
         setupHotKeys()
 
         NotificationCenter.default.addObserver(
@@ -326,7 +361,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         Self.log("""
         ─────────────────────────────────────────────
-         悬浮笔记 M1
+         悬页 (XuanPage)
          ⌥⌘N 新建  ⌥⌘E \(captureActionTitle)  ⌥⌘K 搜索
          ⌥⌘H 显隐全部  ⌥⌘R 全部收起  ⌥⌘L 覆盖菜单栏
         ─────────────────────────────────────────────
@@ -387,7 +422,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if isSelfTest {
             NoteWindowManager.shared.open(Self.selftestID, focus: false)
             runSelfTest()
-        } else {
+        } else if MeetingPrivacyShield.allowsSensitivePresentation {
             if launchProbeOut != nil || cycleProbe != nil || Settings.shared.launchBehavior == "restore" {
                 Self.log("[launch] 恢复上次打开的笔记")
                 NoteWindowManager.shared.restoreSession()
@@ -441,7 +476,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                   el.focus();
                   return document.execCommand('insertText', false, 'CYCLE写入标记ZZZ') ? 'ok':'failed'; })()
                 """) { r in
-                    lines.append("注入打字 = \(r)")
+                    lines.append("注入打字 = \(r as? String ?? "无结果")")
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                         lines.append("注入后磁盘内容 = 「\(NoteStore.shared.load(id))」")
                         // 走真实退出路径
@@ -507,7 +542,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
               return document.execCommand('insertText', false, '启动窗口保存检查QWE') ? 'ok' : 'failed';
             })()
             """) { r in
-                lines.append("② 注入打字 = \(r)")
+                lines.append("② 注入打字 = \(r as? String ?? "无结果")")
 
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
                     ed.evaluate("window.__fnChangeCount || 0") { n in
@@ -531,23 +566,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @MainActor func restartForLanguageChange() {
+        guard MeetingPrivacyShield.allowsSensitivePresentation,
+              Settings.shared.appLanguage != L10n.launchPreference else { return }
+        restartAfterTermination = true
+        NSApp.terminate(nil)
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let manager = NoteWindowManager.shared
+        if DraftInboxWindow.shared.hasUnsavedEdits || AIPopupPanel.hasUnsavedOutput ||
+            TriageWindowController.shared.hasUnsavedOutput || PinnedImageManager.shared.hasUnpreservedResults ||
+            TeleprompterCoordinator.shared.hasUnsavedPreparation || MultimodalPanel.hasUnsavedOutput ||
+            MainActor.assumeIsolated({ EdgeDropAI.hasUnsavedOutput }) {
+            let alert = NSAlert()
+            alert.messageText = L10n.text("还有未保存的会话成果")
+            alert.informativeText = L10n.text("可以返回保存草稿或回答。继续退出将结束当前预览。")
+            alert.addButton(withTitle: L10n.text("返回保存"))
+            alert.addButton(withTitle: L10n.text("继续退出"))
+            // This alert has only neutral copy and remains usable when quitting a protected session.
+            MeetingPrivacyShield.shared.exempt(alert.window)
+            guard alert.runModal() == .alertSecondButtonReturn else {
+                restartAfterTermination = false
+                return .terminateCancel
+            }
+        }
         guard manager.openCount > 0 else { return .terminateNow }
-        manager.saveBeforeQuitting { saved in
+        manager.saveBeforeQuitting { [weak self] saved in
+            if !saved { self?.restartAfterTermination = false }
             sender.reply(toApplicationShouldTerminate: saved)
         }
         return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        NoteWindowManager.shared.discardFrameInteractionForTermination()
+        NoteStore.shared.flushFrameSaves()
         NoteStore.shared.flush()
+        if restartAfterTermination { AppRelaunch.afterTermination() }
     }
 
     private func showOnboarding() {
         let alert = NSAlert()
-        alert.messageText = "悬浮笔记已经就位"
-        alert.informativeText = """
+        alert.messageText = L10n.text("悬页已经就位")
+        alert.informativeText = L10n.text("""
         菜单栏多了一个图标，屏幕边缘多了一个悬浮球。
 
         · 从「笔记目录」搜索和打开笔记，双击悬浮球可直接新建
@@ -556,12 +618,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         · 点笔记窗口打字不会打断你正在看的页面
 
         快捷键：⌥⌘N 新建 · ⌥⌘H 显隐全部 · ⌥⌘R 全部收起 · ⌥⌘L 覆盖菜单栏
-        笔记以 Markdown 存在「文稿 › 悬浮笔记」。
-        """
-        alert.addButton(withTitle: "开始使用")
-        alert.addButton(withTitle: "打开设置…")
+        笔记以 Markdown 格式保存，可在「设置 › 存储位置」查看目录。
+        """)
+        alert.addButton(withTitle: L10n.text("开始使用"))
+        alert.addButton(withTitle: L10n.text("打开设置…"))
         NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertSecondButtonReturn {
+        if alert.runMeetingSensitiveModal() == .alertSecondButtonReturn {
             SettingsWindowController.shared.show()
         }
     }
@@ -573,7 +635,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let button = item.button {
             button.image = Self.menuBarIcon()
             button.image?.isTemplate = true
-            button.toolTip = "悬浮笔记"
+            button.toolTip = L10n.text("悬页")
         }
         let menu = NSMenu()
         menu.delegate = self
@@ -614,12 +676,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+        addMeetingItems(to: menu)
+        guard MeetingPrivacyShield.allowsSensitivePresentation else { return }
 
-        let library = NSMenuItem(title: "笔记目录", symbol: "folder", action: #selector(openNoteLibrary))
+        let actions: [(String, Selector)] = [
+            (L10n.text("草稿与待整理…"), #selector(openDraftInbox)),
+            (L10n.text("撤销上次 AI 修改"), #selector(undoLastAIWrite)),
+            (L10n.text("最近修改记录…"), #selector(openOperationHistory)),
+            (L10n.text("处理保存冲突…"), #selector(openSaveConflicts)),
+            (L10n.text("清空修改历史…"), #selector(clearOperationHistory)),
+        ]
+        for (title, action) in actions {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        let library = NSMenuItem(title: L10n.text("笔记目录"), symbol: "folder", action: #selector(openNoteLibrary))
         library.target = self
         menu.addItem(library)
 
-        let new = NSMenuItem(title: "新建笔记", symbol: "plus", action: #selector(newNote), keyEquivalent: "n")
+        let new = NSMenuItem(title: L10n.text("新建笔记"), symbol: "plus", action: #selector(newNote), keyEquivalent: "n")
         new.keyEquivalentModifierMask = [.option, .command]
         new.target = self
         menu.addItem(new)
@@ -636,7 +713,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(capture)
 
         if Settings.shared.aiEnabled {
-            let ask = NSMenuItem(title: "划词问 AI", symbol: "sparkles",
+            let ask = NSMenuItem(title: L10n.text("划词问 AI"), symbol: "sparkles",
                                  action: #selector(askSelectionFromMenu(_:)), keyEquivalent: "i")
             ask.keyEquivalentModifierMask = [.option, .command]
             ask.target = self
@@ -644,7 +721,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(ask)
         }
 
-        let search = NSMenuItem(title: "搜索笔记…", symbol: "magnifyingglass",
+        let search = NSMenuItem(title: L10n.text("搜索笔记…"), symbol: "magnifyingglass",
                                 action: #selector(searchNotes), keyEquivalent: "k")
         search.keyEquivalentModifierMask = [.option, .command]
         search.target = self
@@ -653,25 +730,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let todayID = DailyNote.todayID()
         let todayCount = DailyNote.entryCount(NoteStore.shared.load(todayID))
         let today = NSMenuItem(
-            title: "今日笔记（\(todayCount) 条）", symbol: "calendar",
+            title: L10n.text("今日笔记（\(todayCount) 条）"), symbol: "calendar",
             action: #selector(openTodayNote), keyEquivalent: "t")
         today.keyEquivalentModifierMask = [.option, .command]
         today.target = self
         menu.addItem(today)
 
         let triage = NSMenuItem(
-            title: "整理今日笔记…\(todayCount > 0 ? "（\(todayCount) 条待整理）" : "")", symbol: "tray",
+            title: todayCount > 0 ? L10n.text("整理今日笔记…（\(todayCount) 条待整理）") : L10n.text("整理今日笔记…"), symbol: "tray",
             action: #selector(openTriage), keyEquivalent: "g")
         triage.keyEquivalentModifierMask = [.option, .command]
         triage.target = self
         menu.addItem(triage)
 
-        let pin = NSMenuItem(title: "截图并固定…", symbol: "pin", action: #selector(startPinCapture), keyEquivalent: "a")
+        let pin = NSMenuItem(title: L10n.text("截图并固定…"), symbol: "pin", action: #selector(startPinCapture), keyEquivalent: "a")
         pin.keyEquivalentModifierMask = [.option, .command]
         pin.target = self
         menu.addItem(pin)
 
-        let privacy = NSMenuItem(title: "投屏时隐藏悬浮窗", symbol: "eye.slash",
+        let imported = NSMenuItem(title: L10n.text("导入图片并固定…"), symbol: "photo.badge.plus", action: #selector(importPinnedImage))
+        imported.target = self
+        menu.addItem(imported)
+        if Settings.shared.aiEnabled {
+            let images = NSMenuItem(title: L10n.text("钉图多图问答…"), symbol: "sparkles", action: #selector(openMultimodal))
+            images.target = self
+            menu.addItem(images)
+        }
+
+        let privacy = NSMenuItem(title: L10n.text("悬页截图中过滤自身浮窗"), symbol: "eye.slash",
                                  action: #selector(toggleScreenSharePrivacy))
         privacy.target = self
         privacy.state = Settings.shared.hideInScreenShare ? .on : .off
@@ -680,7 +766,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let pinnedCount = PinnedImageManager.shared.count
         if pinnedCount > 0 {
             let closePins = NSMenuItem(
-                title: "关闭全部固定图片（\(pinnedCount) 张）", symbol: "pin.slash",
+                title: L10n.text("关闭全部固定图片（\(pinnedCount) 张）"), symbol: "pin.slash",
                 action: #selector(closeAllPins))
             closePins.target = self
             menu.addItem(closePins)
@@ -692,38 +778,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        let collapse = NSMenuItem(title: "全部收起 / 展开", symbol: "rectangle.compress.vertical",
+        let collapse = NSMenuItem(title: L10n.text("全部收起 / 展开"), symbol: "rectangle.compress.vertical",
                                   action: #selector(collapseAll), keyEquivalent: "r")
         collapse.keyEquivalentModifierMask = [.option, .command]
         collapse.target = self
         menu.addItem(collapse)
 
-        let toggle = NSMenuItem(title: "显示 / 隐藏全部笔记", symbol: "eye",
+        let toggle = NSMenuItem(title: L10n.text("显示 / 隐藏全部笔记"), symbol: "eye",
                                 action: #selector(toggleAll), keyEquivalent: "h")
         toggle.keyEquivalentModifierMask = [.option, .command]
         toggle.target = self
         menu.addItem(toggle)
 
         let ball = NSMenuItem(
-            title: Settings.shared.showFloatingBall ? "隐藏悬浮球" : "显示悬浮球",
+            title: Settings.shared.showFloatingBall ? L10n.text("隐藏悬页入口") : L10n.text("显示悬页入口"),
             symbol: "circle.inset.filled",
             action: #selector(toggleFloatingBall), keyEquivalent: "b")
         ball.keyEquivalentModifierMask = [.option, .command]
         ball.target = self
         menu.addItem(ball)
+        if EdgeTabs.shared.isStarted {
+            let edgeMenu = NSMenuItem(title: L10n.text("侧边索引标签"), symbol: "sidebar.right", action: nil)
+            edgeMenu.submenu = EdgeTabs.shared.settingsMenu()
+            menu.addItem(edgeMenu)
+        }
+        let unavailable = failedGlobalKeys + (failedBallGlobalKey.map { [$0] } ?? [])
+        if !unavailable.isEmpty {
+            let conflicts = NSMenuItem(title: L10n.text("全局快捷键未注册：\(unavailable.joined(separator: "、"))"),
+                                       action: nil, keyEquivalent: "")
+            conflicts.isEnabled = false
+            menu.addItem(conflicts)
+        }
 
         let resetBall = NSMenuItem(
-            title: "把悬浮球移回边缘", symbol: "arrow.left.and.right", action: #selector(resetBallPosition))
+            title: L10n.text("把悬浮球移回边缘"), symbol: "arrow.left.and.right", action: #selector(resetBallPosition))
         resetBall.target = self
+        resetBall.isEnabled = EdgeTabs.shared.preferences?.ballMode != .dockedTail
         menu.addItem(resetBall)
 
-        let dock = NSMenuItem(title: "在程序坞中显示图标", symbol: "dock.rectangle",
+        let dock = NSMenuItem(title: L10n.text("在程序坞中显示图标"), symbol: "dock.rectangle",
                               action: #selector(toggleDockIcon))
         dock.target = self
         dock.state = Settings.shared.showInDock ? .on : .off
         menu.addItem(dock)
 
-        let cover = NSMenuItem(title: "盖住菜单栏和程序坞", symbol: "macwindow",
+        let cover = NSMenuItem(title: L10n.text("盖住菜单栏和程序坞"), symbol: "macwindow",
                                action: #selector(toggleCover), keyEquivalent: "l")
         cover.keyEquivalentModifierMask = [.option, .command]
         cover.target = self
@@ -737,7 +836,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
 
         let hasCapturePermission = ScreenCapture.hasPermission
-        let permTitle = hasCapturePermission ? "屏幕录制权限：已授权" : "屏幕录制权限：未授权（点此处理）"
+        let permTitle = hasCapturePermission ? L10n.text("屏幕录制权限：已授权") : L10n.text("屏幕录制权限：未授权（点此处理）")
         let perm = NSMenuItem(title: permTitle, symbol: hasCapturePermission ? "checkmark.shield" : "exclamationmark.triangle",
                               action: #selector(showPermissionHelp))
         perm.target = self
@@ -745,21 +844,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        let settings = NSMenuItem(title: "设置…", symbol: "gearshape", action: #selector(openSettings), keyEquivalent: ",")
+        let settings = NSMenuItem(title: L10n.text("设置…"), symbol: "gearshape", action: #selector(openSettings), keyEquivalent: ",")
         settings.target = self
         menu.addItem(settings)
 
-        let folder = NSMenuItem(title: "打开笔记文件夹", symbol: "folder", action: #selector(openNotesFolder))
+        let folder = NSMenuItem(title: L10n.text("打开笔记文件夹"), symbol: "folder", action: #selector(openNotesFolder))
         folder.target = self
         menu.addItem(folder)
 
-        let maintenance = NSMenuItem(title: "维护与诊断", symbol: "wrench.and.screwdriver", action: nil)
+        let maintenance = NSMenuItem(title: L10n.text("维护与诊断"), symbol: "wrench.and.screwdriver", action: nil)
         let maintenanceMenu = NSMenu()
         for (title, symbol, action) in [
-            ("内存诊断", "memorychip", #selector(printPerf)),
-            ("窗口诊断", "macwindow", #selector(printDiagnostics)),
-            ("清理未使用的附件…", "trash", #selector(cleanupAttachments)),
-            ("重启悬浮笔记", "arrow.clockwise", #selector(restartApp)),
+            (L10n.text("内存诊断"), "memorychip", #selector(printPerf)),
+            (L10n.text("窗口诊断"), "macwindow", #selector(printDiagnostics)),
+            (L10n.text("清理未使用的附件…"), "trash", #selector(cleanupAttachments)),
+            (L10n.text("重启悬页"), "arrow.clockwise", #selector(restartApp)),
         ] {
             let item = NSMenuItem(title: title, symbol: symbol, action: action)
             item.target = self
@@ -770,7 +869,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
 
-        let quit = NSMenuItem(title: "退出悬浮笔记", symbol: "power",
+        let quit = NSMenuItem(title: L10n.text("退出悬页"), symbol: "power",
                               action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quit)
     }
@@ -778,13 +877,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func addRecents(to menu: NSMenu) {
         let recents = NoteStore.shared.recent(limit: 7)
         guard !recents.isEmpty else {
-            let empty = NSMenuItem(title: "（还没有笔记）", action: nil, keyEquivalent: "")
+            let empty = NSMenuItem(title: L10n.text("（还没有笔记）"), action: nil, keyEquivalent: "")
             empty.isEnabled = false
             menu.addItem(empty)
             return
         }
 
-        let header = NSMenuItem(title: "最近笔记", action: nil, keyEquivalent: "")
+        let header = NSMenuItem(title: L10n.text("最近笔记"), action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
 
@@ -798,13 +897,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(open)
 
             let actions = NSMenu()
-            let reveal = NSMenuItem(title: "在访达中显示", symbol: "folder",
+            let reveal = NSMenuItem(title: L10n.text("在访达中显示"), symbol: "folder",
                                     action: #selector(revealRecent(_:)))
             reveal.target = self
             reveal.representedObject = id
             actions.addItem(reveal)
             actions.addItem(.separator())
-            let delete = NSMenuItem(title: "删除…", symbol: "trash", action: #selector(deleteRecent(_:)))
+            let delete = NSMenuItem(title: L10n.text("删除…"), symbol: "trash", action: #selector(deleteRecent(_:)))
             delete.target = self
             delete.representedObject = id
             actions.addItem(delete)
@@ -812,10 +911,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             managed.submenu = actions
             management.addItem(managed)
         }
-        let manage = NSMenuItem(title: "管理最近笔记", symbol: "folder.badge.gearshape", action: nil)
+        let manage = NSMenuItem(title: L10n.text("管理最近笔记"), symbol: "folder.badge.gearshape", action: nil)
         manage.submenu = management
         menu.addItem(manage)
     }
+
+    private func addMeetingItems(to menu: NSMenu) {
+        let ordinary = MeetingPrivacyShield.allowsSensitivePresentation
+        let entry = NSMenuItem(title: ordinary ? L10n.text("进入会议提词…") : L10n.text("提词保护与共享核验…"),
+                               symbol: "text.viewfinder", action: #selector(openTeleprompter))
+        entry.target = self
+        menu.addItem(entry)
+        let emergency = NSMenuItem(title: L10n.text("紧急隐藏   ⌃⌥⌘/"), symbol: "eye.slash",
+                                  action: #selector(hideForMeetingPrivacy))
+        emergency.target = self
+        menu.addItem(emergency)
+        if !ordinary {
+            let change = NSMenuItem(title: L10n.text("隐藏提词并重新核验共享…"), symbol: "rectangle.on.rectangle",
+                                   action: #selector(reverifyTeleprompter))
+            change.target = self
+            menu.addItem(change)
+            let leave = NSMenuItem(title: L10n.text("已停止共享和录制 · 结束提词保护"), symbol: "arrowshape.turn.up.left",
+                                  action: #selector(endTeleprompterSession))
+            leave.target = self
+            menu.addItem(leave)
+            let quit = NSMenuItem(title: L10n.text("退出悬页"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+            quit.target = NSApp
+            menu.addItem(quit)
+        }
+        menu.addItem(.separator())
+    }
+
+    @MainActor @objc private func openTeleprompter() { TeleprompterCoordinator.shared.openFromStatus() }
+
+    @MainActor @objc private func hideForMeetingPrivacy() { TeleprompterCoordinator.shared.emergencyHide() }
+
+    @MainActor @objc private func reverifyTeleprompter() { TeleprompterCoordinator.shared.changeSharingSource() }
+
+    @MainActor @objc private func endTeleprompterSession() { TeleprompterCoordinator.shared.endSession() }
 
     // MARK: - 悬浮球
 
@@ -824,8 +957,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let view = FloatingBallView(frame: NSRect(
             origin: .zero,
             size: NSSize(width: FloatingBallPanel.ballSize, height: FloatingBallPanel.ballSize)))
-        view.onClick = { [weak self] in self?.showLauncherMenu(anchor: view) }
+        view.onClick = { [weak self, weak view] in if let view { self?.showLauncherMenu(anchor: view) } }
         view.onDoubleClick = { [weak self] in self?.newNote() }
+        view.onManualPlacement = { [weak self] in
+            guard let self else { return }
+            self.recoverPreferredBallFrame()
+            self.layoutIndependentBall()
+        }
         panel.contentView = view
         ballPanel = panel
         ballView = view
@@ -845,9 +983,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         lastBallEdge = Settings.shared.ballEdge
 
-        if Settings.shared.showFloatingBall {
-            panel.orderFrontRegardless()
-        }
+        recoverPreferredBallFrame()
+    }
+
+    private func recoverPreferredBallFrame() {
+        preferredBallFrame = UserDefaults.standard.string(forKey: "ballFrame").map(NSRectFromString)
+        if preferredBallFrame?.isEmpty != false { preferredBallFrame = ballPanel?.frame }
+    }
+
+    private func layoutIndependentBall() {
+        guard let panel = ballPanel, ballView?.isDragging != true else { return }
+        guard MeetingPrivacyShield.allowsSensitivePresentation else { panel.orderOut(nil); return }
+        let independent = EdgeTabs.shared.preferences?.ballMode == .independent || !EdgeTabs.shared.isStarted
+        guard independent, Settings.shared.showFloatingBall else { panel.orderOut(nil); return }
+        let desired = preferredBallFrame ?? panel.frame
+        let frame = EdgeTabs.shared.isStarted ? EdgeTabs.shared.independentBallFrame(desired) : desired
+        guard let frame else { panel.orderOut(nil); return }
+        if panel.frame != frame { panel.setFrame(frame, display: true) }
+        if !panel.isVisible { panel.orderFrontRegardless() }
     }
 
     /// 响应「在程序坞中显示图标」开关
@@ -867,7 +1020,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// 自检用：悬浮球当前是否可见
-    var ballIsVisible: Bool { ballPanel?.isVisible ?? false }
+    var ballIsVisible: Bool { ballPanel?.isVisible == true || EdgeTabs.shared.hasLauncher }
 
     private var lastBallEdge: String?
 
@@ -875,25 +1028,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func applyBallSettings() {
         guard let panel = ballPanel else { return }
         panel.sharingType = Settings.shared.windowSharingType
-
-        guard Settings.shared.showFloatingBall else {
-            panel.orderOut(nil)
-            return
-        }
-
-        panel.orderFrontRegardless()
-
-        // 只在「贴边位置」这个设置真的被改了的时候才重新吸附。
-        // 启动时 lastBallEdge 已经初始化过，所以不会覆盖恢复出来的位置。
+        EdgeTabs.shared.updateLauncherPreferenceFromLegacyControl()
         let edge = Settings.shared.ballEdge
         if lastBallEdge != edge {
-            ballView?.applyEdge(animated: lastBallEdge != nil)
+            ballView?.applyEdge(animated: false)
+            recoverPreferredBallFrame()
             lastBallEdge = edge
         }
+        EdgeTabs.shared.refreshLauncherLayout()
+        layoutIndependentBall()
     }
 
     func menuWillOpen(_ menu: NSMenu) {
-        guard menu === statusItem?.menu,
+        guard MeetingPrivacyShield.allowsSensitivePresentation, menu === statusItem?.menu,
               let source = SelectionCapture.frontmostSource() else { return }
         let context = MenuCaptureContext(source: source, trigger: .statusMenu)
         for item in menu.items where item.action == #selector(captureSelectionFromMenu(_:))
@@ -903,6 +1050,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func showLauncherMenu(anchor: NSView) {
+        guard MeetingPrivacyShield.allowsSensitivePresentation else { return }
         let menu = NSMenu()
         launcherMenu = menu
         launcherCaptureSource = SelectionCapture.frontmostSource()
@@ -911,28 +1059,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             launcherCaptureSource = nil
         }
         menu.delegate = self
-        menu.popUp(positioning: nil,
-                   at: NSPoint(x: 0, y: anchor.bounds.minY - 4),
-                   in: anchor)
+        EdgeTabs.shared.withMenuTracking {
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchor.bounds.minY - 4), in: anchor)
+        }
     }
 
     // MARK: - 热键
 
+    private static let fixedGlobalKeys = [Key.n, Key.h, Key.r, Key.l, Key.e, Key.k, Key.t, Key.g, Key.a, Key.i]
+
     private func setupHotKeys() {
-        hotKeys = [
-            GlobalHotKey(keyCode: Key.n, modifiers: Key.cmdOption) { [weak self] in self?.newNote() },
-            GlobalHotKey(keyCode: Key.h, modifiers: Key.cmdOption) { [weak self] in self?.toggleAll() },
-            GlobalHotKey(keyCode: Key.r, modifiers: Key.cmdOption) { [weak self] in self?.collapseAll() },
-            GlobalHotKey(keyCode: Key.l, modifiers: Key.cmdOption) { [weak self] in self?.toggleCover() },
-            GlobalHotKey(keyCode: Key.e, modifiers: Key.cmdOption) { [weak self] in self?.captureSelection() },
-            GlobalHotKey(keyCode: Key.k, modifiers: Key.cmdOption) { [weak self] in self?.searchNotes() },
-            GlobalHotKey(keyCode: Key.t, modifiers: Key.cmdOption) { [weak self] in self?.openTodayNote() },
-            GlobalHotKey(keyCode: Key.g, modifiers: Key.cmdOption) { [weak self] in self?.openTriage() },
-            GlobalHotKey(keyCode: Key.b, modifiers: Key.cmdOption) { [weak self] in self?.toggleFloatingBall() },
-            GlobalHotKey(keyCode: Key.a, modifiers: Key.cmdOption) { [weak self] in self?.startPinCapture() },
-            GlobalHotKey(keyCode: Key.i, modifiers: Key.cmdOption) { [weak self] in self?.askSelection() },
-        ].compactMap { $0 }
-        Self.log("[hotkey] 已注册 \(hotKeys.count)/11 个全局热键")
+        let actions: [(String, () -> Void)] = [
+            ("N", { [weak self] in self?.newNote() }),
+            ("H", { [weak self] in self?.toggleAll() }),
+            ("R", { [weak self] in self?.collapseAll() }),
+            ("L", { [weak self] in self?.toggleCover() }),
+            ("E", { [weak self] in self?.captureSelection() }),
+            ("K", { [weak self] in self?.searchNotes() }),
+            ("T", { [weak self] in self?.openTodayNote() }),
+            ("G", { [weak self] in self?.openTriage() }),
+            ("A", { [weak self] in MainActor.assumeIsolated { self?.startPinCapture() } }),
+            ("I", { [weak self] in self?.askSelection() }),
+        ]
+        failedGlobalKeys = []
+        hotKeys = zip(Self.fixedGlobalKeys, actions).compactMap { key, action in
+            if let hotKey = GlobalHotKey(keyCode: key, modifiers: Key.cmdOption, handler: action.1) {
+                return hotKey
+            }
+            failedGlobalKeys.append("⌥⌘" + action.0)
+            return nil
+        }
+        edgeHotKeys = [
+            (Key.period, "⌃⌥⌘.", { EdgeTabs.shared.shortcut() }),
+            (Key.slash, "⌃⌥⌘/", { MainActor.assumeIsolated { TeleprompterCoordinator.shared.emergencyHide() } }),
+        ].compactMap { key, label, action in
+            guard let hotKey = GlobalHotKey(keyCode: key, modifiers: Key.cmdOptionControl, handler: action) else {
+                failedGlobalKeys.append(label)
+                return nil
+            }
+            return hotKey
+        }
+        updateBallGlobalHotKey()
+        NotificationCenter.default.addObserver(forName: FloatingBallShortcut.didChange, object: nil,
+                                               queue: .main) { [weak self] _ in
+            self?.updateBallGlobalHotKey()
+        }
+        Self.log("[hotkey] 已注册 \(hotKeys.count)/\(actions.count) 个内置全局热键")
+    }
+
+    private func updateBallGlobalHotKey() {
+        ballGlobalHotKey = nil
+        failedBallGlobalKey = nil
+        guard let choice = FloatingBallShortcut.preference else { return }
+        if choice.modifiers != Key.cmdOption || !Self.fixedGlobalKeys.contains(choice.keyCode) {
+            ballGlobalHotKey = GlobalHotKey(keyCode: choice.keyCode, modifiers: choice.modifiers) { [weak self] in
+                self?.toggleFloatingBall()
+            }
+        }
+        if ballGlobalHotKey == nil {
+            failedBallGlobalKey = choice.label
+            Self.log("[hotkey] 全局悬浮球快捷键未注册：\(choice.label)")
+        }
     }
 
     // MARK: - 动作
@@ -945,7 +1132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func revealRecent(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String else { return }
+        guard MeetingPrivacyShield.allowsSensitivePresentation, let id = sender.representedObject as? String else { return }
         NoteStore.shared.flush()
         NSWorkspace.shared.activateFileViewerSelecting([NoteStore.shared.url(for: id)])
     }
@@ -954,13 +1141,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let id = sender.representedObject as? String else { return }
         let directory = NoteStore.shared.root
         let alert = NSAlert()
-        alert.messageText = "删除「\(id)」？"
-        alert.informativeText = "笔记文件会被移到废纸篓，可以恢复。"
-        alert.addButton(withTitle: "移到废纸篓")
-        alert.addButton(withTitle: "取消")
+        alert.messageText = L10n.text("删除「\(id)」？")
+        alert.informativeText = L10n.text("笔记文件会被移到废纸篓，可以恢复。")
+        alert.addButton(withTitle: L10n.text("移到废纸篓"))
+        alert.addButton(withTitle: L10n.text("取消"))
         alert.alertStyle = .warning
         NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn, NoteStore.shared.root == directory else { return }
+        guard alert.runMeetingSensitiveModal() == .alertFirstButtonReturn, NoteStore.shared.root == directory else { return }
 
         NoteWindowManager.shared.moveNoteToTrash(id) { result in
             if case .failure(let error) = result {
@@ -973,18 +1160,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func collapseAll() { NoteWindowManager.shared.collapseAll() }
 
     @objc private func resetBallPosition() {
-        ballView?.applyEdge(animated: true)
+        ballView?.applyEdge(animated: false)
+        recoverPreferredBallFrame()
+        layoutIndependentBall()
         Self.log("[ball] 已移回\(Settings.shared.ballEdge == "left" ? "左" : "右")边缘")
     }
 
     /// ⌥⌘B：隐藏 / 显示悬浮球
     @objc private func toggleFloatingBall() {
-        Settings.shared.showFloatingBall.toggle()
+        guard MeetingPrivacyShield.allowsSensitivePresentation else { return }
+        if !EdgeTabs.shared.toggleLauncher() { Settings.shared.showFloatingBall.toggle() }
         let shown = Settings.shared.showFloatingBall
-        Self.log("[ball] 悬浮球已\(shown ? "显示" : "隐藏")（⌥⌘B 可切回）")
+        Self.log("[ball] 悬浮球已\(shown ? "显示" : "隐藏")（在悬页内可按 ⌥⌘B）")
         // 隐藏时给一次轻提示，免得用户以为功能坏了；显示时不用提示
         if !shown {
-            CaptureToast.shared.show("悬浮球已隐藏 · ⌥⌘B 可切回", accent: .systemGray)
+            CaptureToast.shared.show(L10n.text("悬浮球已隐藏 · 可从菜单栏恢复"), accent: .systemGray)
         }
     }
 
@@ -994,6 +1184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func toggleCover() {
+        guard MeetingPrivacyShield.allowsSensitivePresentation else { return }
         let lvl = NoteWindowManager.shared.toggleMenuBarCover()
         Self.log("[settings] 置顶层级 → \(lvl.rawValue) (\(lvl.level.rawValue))")
     }
@@ -1003,6 +1194,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func openSettings() { SettingsWindowController.shared.show() }
+
+    @MainActor @objc private func openDraftInbox() { LibraryOperations.shared.showDraftInbox() }
+    @objc private func undoLastAIWrite() { LibraryOperations.shared.undoLastAI() }
+    @objc private func openOperationHistory() { LibraryOperations.shared.showHistory() }
+    @objc private func openSaveConflicts() { LibraryOperations.shared.showSaveConflicts() }
+    @objc private func clearOperationHistory() { LibraryOperations.shared.clearHistoryWithConfirmation() }
 
     @objc private func openNoteLibrary() {
         NoteLibraryWindow.shared.show(openToday: { [weak self] in self?.openTodayNote() })
@@ -1030,6 +1227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return w.start { [weak self, weak w] ids in
             guard let w, self?.watcher === w else { return }
             NoteWindowManager.shared.reloadFromDisk(ids)
+            EdgeTabs.shared.externalNotesChanged(ids)
             NoteStore.shared.notifyChanged()
         } ? w : nil
     }
@@ -1095,8 +1293,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func startSelectionCapture(from source: SelectionCapture.Source?, trigger: CaptureTrigger,
                                        purpose: CapturePurpose = .save) {
+        guard let privacyGeneration = MeetingPrivacyShield.presentationGeneration else { return }
         if purpose == .ask, !Settings.shared.aiEnabled {
-            CaptureToast.shared.show("点击此处，在设置中开启 AI 功能", accent: .systemOrange) {
+            CaptureToast.shared.show(L10n.text("点击此处，在设置中开启 AI 功能"), accent: .systemOrange) {
                 SettingsWindowController.shared.show()
             }
             return
@@ -1104,18 +1303,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !captureInProgress, !NoteWindowManager.shared.isChangingNotesDirectory else { return }
         let directory = NoteStore.shared.root
         captureInProgress = true
+        EdgeTabs.shared.beginCapture()
         Self.log("[capture] 触发=\(trigger.rawValue) 来源快照=\(source?.appName ?? "无")")
         Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.captureInProgress = false }
+            defer { self.captureInProgress = false; EdgeTabs.shared.endCapture() }
             if trigger != .hotKey {
                 // 菜单动作可能在 AppKit 结束跟踪前执行。给原应用一个短暂的恢复机会。
                 try? await Task.sleep(nanoseconds: 80_000_000)
             }
-            switch await SelectionCapture.capture(from: source) {
+            guard MeetingPrivacyShield.allowsSensitivePresentation,
+                  MeetingPrivacyShield.presentationGeneration == privacyGeneration else { return }
+            let result = await SelectionCapture.capture(from: source)
+            guard MeetingPrivacyShield.allowsSensitivePresentation,
+                  MeetingPrivacyShield.presentationGeneration == privacyGeneration else { return }
+            switch result {
             case .success(let selection):
                 guard NoteStore.shared.root == directory, !NoteWindowManager.shared.isChangingNotesDirectory else {
-                    CaptureToast.shared.show("笔记目录已更改，请重新划词", accent: .systemOrange)
+                    CaptureToast.shared.show(L10n.text("笔记目录已更改，请重新划词"), accent: .systemOrange)
                     return
                 }
                 if purpose == .ask {
@@ -1139,37 +1344,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         case .sourceUnavailable:
             message = trigger == .hotKey
-                ? "请在其他应用选中文字后按 \(purpose.shortcut)"
-                : "未能读取原应用选区，请回到原文选中后按 \(purpose.shortcut)"
+                ? L10n.text("请在其他应用选中文字后按 \(purpose.shortcut)")
+                : L10n.text("未能读取原应用选区，请回到原文选中后按 \(purpose.shortcut)")
         case .noSelectedText:
-            message = "未检测到选中文字，请先选中后按 \(purpose.shortcut)"
+            message = L10n.text("未检测到选中文字，请先选中后按 \(purpose.shortcut)")
         }
         Self.log("[capture] 触发=\(trigger.rawValue) 失败=\(message)")
         CaptureToast.shared.show(message, accent: .systemOrange)
     }
 
-    private func showSelectionAI(_ selection: CapturedSelection, from source: SelectionCapture.Source?, directory: URL) {
-        let title = [selection.sourceTitle, selection.sourceApp].compactMap { $0 }.first ?? "原应用"
+    @MainActor private func showSelectionAI(_ selection: CapturedSelection, from source: SelectionCapture.Source?, directory: URL) {
+        let title = [selection.sourceTitle, selection.sourceApp].compactMap { $0 }.first ?? L10n.text("原应用")
         let preview = "\(title) · \(String(selection.text.prefix(180)))"
-        AIPopupPanel.show(title: "划词问 AI", context: selection.text, preview: preview, prompts: [
-            .init(title: "解释", text: "解释这段文字，说明关键概念。"),
-            .init(title: "翻译", text: "将这段文字做准确的中英互译。"),
-            .init(title: "提炼要点", text: "提炼这段文字的主要观点。")
+        let library = NoteStore.shared.appearanceLibraryID()
+        AIPopupPanel.show(title: L10n.text("划词问 AI"), context: selection.text, preview: preview, prompts: [
+            .init(title: L10n.text("解释"), text: "解释这段文字，说明关键概念。"),
+            .init(title: L10n.text("翻译"), text: "将这段文字做准确的中英互译。"),
+            .init(title: L10n.text("提炼要点"), text: "提炼这段文字的主要观点。")
         ], actions: [
-            .init(title: "原文 + AI 解读存入今日笔记") { answer in
-                guard NoteStore.shared.root == directory, !NoteWindowManager.shared.isChangingNotesDirectory else {
-                    CaptureToast.shared.show("笔记目录已更改，请重新划词", accent: .systemOrange)
+            .init(title: L10n.text("原文 + AI 解读存入今日笔记")) { answer in
+                guard let library, NoteStore.shared.root == directory, !NoteWindowManager.shared.isChangingNotesDirectory else {
+                    CaptureToast.shared.show(L10n.text("笔记目录已更改，请重新划词"), accent: .systemOrange)
                     return
                 }
                 let quoted = answer.split(separator: "\n", omittingEmptySubsequences: false)
                     .map { $0.isEmpty ? ">" : "> \($0)" }.joined(separator: "\n")
                 let entry = DailyNote.entry(for: selection) + "\n**AI 解读**\n\n" + quoted + "\n"
-                DailyNote.append(entry: entry) { id in
-                    let saved = !id.isEmpty
-                    CaptureToast.shared.show(saved ? "原文与 AI 解读已存入今日笔记" : "存入失败，请检查笔记目录",
-                                             accent: saved ? .systemGreen : .systemRed)
-                    if saved { Self.log("[ai] 原文和解读已存入今日笔记，含来源链接=\(selection.sourceURL != nil)") }
+                let note = DailyNote.todayID()
+                LibraryOperations.shared.appendAI(to: note, markdown: entry, library: library,
+                                                  title: "原文与 AI 解读 · \(note)") {
+                    AIPopupPanel.markCurrentOutputSaved(answer)
                 }
+            }, .init(title: L10n.text("保存为 AI 草稿…")) { answer in
+                guard let library, NoteStore.shared.root == directory else { return }
+                MainActor.assumeIsolated { LibraryOperations.shared.saveAIAsDraft(title: "划词解读", markdown: answer, library: library) }
             }
         ])
         Self.log("[ai] 划词卡已打开，原应用仍在前台=\(source?.isFrontmost == true)")
@@ -1195,13 +1403,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DailyNote.append(entry: DailyNote.entry(for: sel)) { [weak self] id in
             guard let self else { return }
             guard !id.isEmpty else {
-                CaptureToast.shared.show("存入失败，请检查笔记目录",
+                CaptureToast.shared.show(L10n.text("存入失败，请检查笔记目录"),
                                          accent: .systemRed)
                 Self.log("[capture] 写入今日笔记失败")
                 return
             }
             let count = DailyNote.entryCount(NoteStore.shared.load(id))
-            CaptureToast.shared.show("已存入今日笔记 · 第 \(count) 条") { [weak self] in
+            CaptureToast.shared.show(L10n.text("已存入今日笔记 · 第 \(count) 条")) { [weak self] in
                 self?.openTodayNote()
             }
             Self.log("[capture] 已静默存入 \(id)，当前 \(count) 条，来源仍在前台=\(source?.isFrontmost == true ? "是" : "否")")
@@ -1210,44 +1418,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - 截图固定
 
-    /// ⌥⌘A：框选一块屏幕区域并把它钉在屏幕上
-    @objc private func startPinCapture() {
-        guard !CaptureOverlay.shared.isActive else { return }
+    private var pinCaptureInFlight = false
 
+    /// ⌥⌘A：框选一块屏幕区域并把它钉在屏幕上
+    @MainActor @objc private func startPinCapture() {
+        guard let privacyGeneration = MeetingPrivacyShield.presentationGeneration,
+              !CaptureOverlay.shared.isActive, !pinCaptureInFlight else { return }
+        CaptureRecoveryPanel.dismiss()
         guard ScreenCapture.hasPermission else {
-            promptScreenRecording()
+            showPinCaptureFailure(.permissionDenied)
             return
         }
 
-        CaptureOverlay.shared.begin { [weak self] cocoaRect in
-            guard let self else { return }
-            guard let cocoaRect else {
-                Self.log("[pin] 用户取消")
-                return
-            }
+        let began = CaptureOverlay.shared.beginSelection(onDisplayChanged: { [weak self] in
+            self?.showPinCaptureFailure(.displayChanged)
+        }) { [weak self] selection in
+            guard let self, let selection else { return }
+            self.pinCaptureInFlight = true
+            EdgeTabs.shared.beginCapture()
 
-            let cgRect = ScreenCapture.screenPointRect(fromCocoa: cocoaRect)
-            Self.log(String(format: "[pin] 框选 %.0f×%.0f pt → 屏幕坐标 (%.0f, %.0f)",
-                            cocoaRect.width, cocoaRect.height, cgRect.origin.x, cgRect.origin.y))
-
-            // 遮罩刚关掉，等一帧再截，否则可能把遮罩自己拍进去
+            // The overlay's order-out should reach the compositor before requesting pixels.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
-                ScreenCapture.capture(rect: cgRect) { image in
-                    guard let image else {
-                        CaptureToast.shared.show("截取失败 · 请检查屏幕录制权限", accent: .systemRed)
-                        Self.log("[pin] 截取失败")
-                        return
+                ScreenCapture.capture(selection: selection, consentGeneration: privacyGeneration) { result in
+                    defer {
+                        self.pinCaptureInFlight = false
+                        EdgeTabs.shared.endCapture()
                     }
-                    // 位图是物理像素（Retina 上是 2 倍）。这里按「屏幕点」尺寸建 NSImage，
-                    // 显示出来才是原本的视觉大小，而不是被放大一倍。
-                    let nsImage = NSImage(cgImage: image, size: cocoaRect.size)
-                    PinnedImageManager.shared.pin(nsImage, sourceRect: cocoaRect, original: image)
-                    Self.log("[pin] 已固定 \(image.width)×\(image.height) 像素 "
-                           + "（\(Int(cocoaRect.width))×\(Int(cocoaRect.height)) pt）")
+                    guard MeetingPrivacyShield.presentationGeneration == privacyGeneration else { return }
+                    switch result {
+                    case .success(let image):
+                        let rect = selection.cocoaRect
+                        let displayImage = NSImage(cgImage: image, size: rect.size)
+                        PinnedImageManager.shared.pin(displayImage, sourceRect: rect, original: image)
+                    case .failure(let stage):
+                        self.showPinCaptureFailure(stage)
+                    }
                 }
             }
         }
+        if !began { showPinCaptureFailure(.displayUnavailable) }
     }
+
+    @MainActor private func showPinCaptureFailure(_ failure: ScreenCapture.Failure) {
+        CaptureRecoveryPanel.show(failure, canReuse: !PinnedImageManager.shared.isEmpty,
+            retry: { [weak self] in self?.startPinCapture() },
+            reuse: { PinnedImageManager.shared.reuseExistingPin() },
+            importImage: { PinnedImageManager.shared.importImage() },
+            authorize: {
+                let allowed = ScreenCapture.requestPermission()
+                if !allowed { ScreenCapture.openPrivacySettings() }
+            })
+    }
+
+    @MainActor @objc private func openMultimodal() { MultimodalPanel.open() }
+    @MainActor @objc private func importPinnedImage() { PinnedImageManager.shared.importImage() }
 
     @objc private func closeAllPins() {
         PinnedImageManager.shared.closeAll()
@@ -1256,34 +1480,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func promptScreenRecording() {
         let alert = NSAlert()
-        alert.messageText = "还差「屏幕录制」权限"
-        alert.informativeText = """
-        截图需要这项系统权限。
+        alert.messageText = L10n.text("还差「屏幕录制」权限")
+        alert.informativeText = L10n.text("""
+        悬页截图需要这项系统权限。请在系统设置的「屏幕录制」列表中允许「悬页」。
 
         如果你觉得「我明明已经开了」，通常是这两个原因：
 
-        ① 授权之后没重启 App。这项权限只对新启动的进程生效。
+        ① 授权之后没重启悬页。这项权限对新启动的进程生效。
 
-        ② 系统设置里那条是旧版本的记录。每次重新构建，App 的签名都会变，
-           系统会当成另一个程序 —— 那条记录显示「已开启」，
-           但对现在这份二进制并不生效。
+        ② 系统设置显示的是另一份应用副本的权限记录。请检查允许截屏的是当前安装的悬页。
 
         建议先点「清除旧记录并重新授权」，它会清掉历史记录并重新发起申请。
-        你在系统设置里勾选之后，再点「重启 App」。
-        """
-        alert.addButton(withTitle: "清除旧记录并重新授权")
-        alert.addButton(withTitle: "打开系统设置")
-        alert.addButton(withTitle: "重启 App")
-        alert.addButton(withTitle: "稍后")
+        你在系统设置里勾选之后，再点「重启悬页」。
+        """)
+        alert.addButton(withTitle: L10n.text("清除旧记录并重新授权"))
+        alert.addButton(withTitle: L10n.text("打开系统设置"))
+        alert.addButton(withTitle: L10n.text("重启悬页"))
+        alert.addButton(withTitle: L10n.text("稍后"))
         NSApp.activate(ignoringOtherApps: true)
 
-        switch alert.runModal() {
+        switch alert.runMeetingSensitiveModal() {
         case .alertFirstButtonReturn:
             let cleared = ScreenCapture.resetPermission()
             Self.log("[perm] 清除旧记录 = \(cleared ? "成功" : "失败")")
             ScreenCapture.requestPermission()
             ScreenCapture.openPrivacySettings()
-            Self.log("[perm] 已重新申请；勾选后请点「重启 App」")
+            Self.log("[perm] 已重新申请；勾选后请点「重启悬页」")
         case .alertSecondButtonReturn:
             ScreenCapture.requestPermission()
             ScreenCapture.openPrivacySettings()
@@ -1322,7 +1544,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func openTodayNote() {
-        guard !NoteWindowManager.shared.isChangingNotesDirectory else { return }
+        guard MeetingPrivacyShield.allowsSensitivePresentation, !NoteWindowManager.shared.isChangingNotesDirectory else { return }
         let id = DailyNote.todayID()
         NoteStore.shared.ensureNote(id)
         NoteWindowManager.shared.open(id)
@@ -1331,17 +1553,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func promptAccessibility() {
         let alert = NSAlert()
-        alert.messageText = "需要「辅助功能」权限才能抓取选中文字"
-        alert.informativeText = """
-        悬浮笔记要读取你在其他 App 里选中的文字，需要这项系统权限。
+        alert.messageText = L10n.text("需要「辅助功能」权限才能抓取选中文字")
+        alert.informativeText = L10n.text("""
+        悬页要读取你在其他 App 里选中的文字，需要这项系统权限。
 
-        点「打开系统设置」后，在「隐私与安全性 › 辅助功能」里勾选「悬浮笔记」。
+        点「打开系统设置」后，在「隐私与安全性 › 辅助功能」里勾选「悬页」。
         授权后无需重启，直接再按 ⌥⌘E 即可。
-        """
-        alert.addButton(withTitle: "打开系统设置")
-        alert.addButton(withTitle: "稍后")
+        """)
+        alert.addButton(withTitle: L10n.text("打开系统设置"))
+        alert.addButton(withTitle: L10n.text("稍后"))
         NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertFirstButtonReturn {
+        if alert.runMeetingSensitiveModal() == .alertFirstButtonReturn {
             SelectionCapture.requestPermission()
             if let url = URL(string:
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
@@ -1355,211 +1577,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         SearchWindowController.shared.toggle()
     }
 
-    @objc private func cleanupAttachments() {
-        guard !NoteWindowManager.shared.isChangingNotesDirectory else { return }
-        let directory = NoteStore.shared.root
-        let preview = AttachmentGC.collect(dryRun: true)
-        guard preview.removed > 0 else {
-            let a = NSAlert()
-            a.messageText = "没有需要清理的附件"
-            a.informativeText = "共 \(preview.totalAttachments) 个附件，全部都在使用中。"
-            a.addButton(withTitle: "好")
-            NSApp.activate(ignoringOtherApps: true)
-            a.runModal()
+    @MainActor @objc private func cleanupAttachments() {
+        let manager = NoteWindowManager.shared
+        guard !manager.isChangingNotesDirectory, let library = NoteStore.shared.appearanceLibraryID() else { return }
+        let preview = AttachmentGC.collect()
+        if let reason = preview.blockedReason {
+            CaptureToast.shared.show(L10n.text("附件清理已暂停：\(reason)"), accent: .systemOrange)
             return
         }
-
-        let mb = Double(preview.removedBytes) / 1024 / 1024
-        let a = NSAlert()
-        a.messageText = "发现 \(preview.removed) 个未使用的附件"
-        a.informativeText = String(format: "共 %.2f MB，删除后无法从笔记里恢复（但可以从废纸篓找回）。", mb)
-        a.addButton(withTitle: "移到废纸篓")
-        a.addButton(withTitle: "取消")
-        NSApp.activate(ignoringOtherApps: true)
-        guard a.runModal() == .alertFirstButtonReturn,
-              NoteStore.shared.root == directory,
-              !NoteWindowManager.shared.isChangingNotesDirectory else { return }
-
-        var moved = 0
-        for name in preview.removedNames {
-            let url = NoteStore.shared.attachmentsDir.appendingPathComponent(name)
-            NSWorkspace.shared.recycle([url]) { _, _ in }
-            moved += 1
+        guard preview.removed > 0 else {
+            CaptureToast.shared.show(L10n.text("没有需要清理的附件"), accent: .systemGray)
+            return
         }
-        Self.log("[gc] 已清理 \(moved) 个未使用附件")
+        let alert = NSAlert()
+        alert.messageText = L10n.text("移入废纸篓的候选附件共 \(preview.removed) 个")
+        alert.informativeText = L10n.text("确认后会检查正在编辑的笔记与最新引用，仅移走仍未被引用的已审核文件。")
+        alert.addButton(withTitle: L10n.text("移到废纸篓"))
+        alert.addButton(withTitle: L10n.text("取消"))
+        guard alert.runMeetingSensitiveModal() == .alertFirstButtonReturn else { return }
+        manager.withSavedNotesForTriage(Set(manager.openIDs), change: {
+            (AttachmentGC.trashReviewed(preview, expectedLibraryID: library), [])
+        }) { result in
+            switch result {
+            case .success(let finished):
+                if let reason = finished.blockedReason { CaptureToast.shared.show(reason, accent: .systemOrange) }
+                else { CaptureToast.shared.show(L10n.text("已移到废纸篓 \(finished.removed) 个附件"), accent: .systemGreen) }
+            case .failure(let error):
+                CaptureToast.shared.show(error.localizedDescription, accent: .systemOrange)
+            }
+        }
     }
 
     // MARK: - 当前笔记（外观 / 导出）
 
     private func addCurrentNoteMenu(to menu: NSMenu) {
-        guard let id = NoteWindowManager.shared.activeNoteID else {
-            let none = NSMenuItem(title: "当前笔记（无）", action: nil, keyEquivalent: "")
+        let manager = NoteWindowManager.shared
+        guard let id = manager.activeNoteID, let panel = manager.panel(for: id),
+              let identity = panel.noteAppearanceIdentity, let anchor = panel.contentView else {
+            let none = NSMenuItem(title: L10n.text("当前笔记（无）"), action: nil, keyEquivalent: "")
             none.isEnabled = false
             menu.addItem(none)
             return
         }
 
-        let root = NSMenuItem(title: "当前笔记：\(id.prefix(28))", symbol: "doc.text", action: nil)
-        let sub = NSMenu()
-
-        // 透明度
-        let opacityItem = NSMenuItem(title: "透明度", symbol: "circle.lefthalf.filled", action: nil)
-        let opacityMenu = NSMenu()
-        let current = Settings.shared.opacity(for: id)
-        for pct in [100, 90, 80, 70, 55, 40] {
-            let v = Double(pct) / 100.0
-            let mi = NSMenuItem(title: "\(pct)%",
-                                action: #selector(setOpacityAction(_:)), keyEquivalent: "")
-            mi.state = abs(current - v) < 0.01 ? .on : .off
-            mi.target = self
-            mi.representedObject = ["id": id, "value": v]
-            opacityMenu.addItem(mi)
-        }
-        opacityItem.submenu = opacityMenu
-        sub.addItem(opacityItem)
-
-        // 主题
-        let themeItem = NSMenuItem(title: "主题", symbol: "sun.max", action: nil)
-        let themeMenu = NSMenu()
-        let curTheme = Settings.shared.theme(for: id)
-        for (key, label) in [("auto", "跟随系统"), ("light", "浅色"), ("dark", "深色")] {
-            let mi = NSMenuItem(title: label,
-                                action: #selector(setThemeAction(_:)), keyEquivalent: "")
-            mi.state = curTheme == key ? .on : .off
-            mi.target = self
-            mi.representedObject = ["id": id, "value": key]
-            themeMenu.addItem(mi)
-        }
-        themeItem.submenu = themeMenu
-        sub.addItem(themeItem)
-
-        // 背景（单篇覆盖）
-        let bgItem = NSMenuItem(title: "背景", symbol: "photo", action: nil)
-        let bgMenu = NSMenu()
-        let curBG = Settings.shared.background(for: id)
-        let followsGlobal = !Settings.shared.hasOwnBackground(id)
-
-        let follow = NSMenuItem(
-            title: "跟随全局（\(BackgroundCatalog.label(for: Settings.shared.noteBackground))）",
-            action: #selector(setBackgroundAction(_:)), keyEquivalent: "")
-        follow.state = followsGlobal ? .on : .off
-        follow.target = self
-        follow.representedObject = ["id": id, "value": NSNull()]
-        bgMenu.addItem(follow)
-        bgMenu.addItem(.separator())
-
-        for opt in BackgroundCatalog.all {
-            let mi = NSMenuItem(title: opt.label,
-                                action: #selector(setBackgroundAction(_:)), keyEquivalent: "")
-            mi.state = !followsGlobal && curBG == opt.key ? .on : .off
-            mi.target = self
-            mi.representedObject = ["id": id, "value": opt.key]
-            bgMenu.addItem(mi)
-        }
-        bgItem.submenu = bgMenu
-        sub.addItem(bgItem)
-
-        // 置顶开关
-        let pinned = NoteWindowManager.shared.panel(for: id)?.isPinnedOnTop ?? true
-        let pin = NSMenuItem(title: "保持置顶", symbol: "pin",
-                             action: #selector(togglePinAction(_:)))
-        pin.state = pinned ? .on : .off
-        pin.target = self
-        pin.representedObject = id
-        sub.addItem(pin)
-
-        sub.addItem(.separator())
-
-        // 导出
-        let exportItem = NSMenuItem(title: "导出 / 复制", symbol: "square.and.arrow.up", action: nil)
-        let exportMenu = NSMenu()
-        for (sel, label) in [
-            (#selector(exportRTF), "存为 RTF…"),
-            (#selector(copyRichText), "复制为富文本"),
-            (#selector(copyMarkdown), "复制为 Markdown"),
-        ] {
-            let mi = NSMenuItem(title: label, action: sel, keyEquivalent: "")
-            mi.target = self
-            exportMenu.addItem(mi)
-        }
-        exportItem.submenu = exportMenu
-        sub.addItem(exportItem)
-
-        root.submenu = sub
+        let root = NSMenuItem(title: L10n.text("当前笔记：\(id.prefix(28))"), symbol: "doc.text", action: nil)
+        let rect = NSRect(x: anchor.bounds.midX, y: anchor.bounds.maxY - 20, width: 1, height: 1)
+        root.submenu = NoteActionRouter.shared.menu(for: identity, title: id, source: .panel,
+                                                   anchor: anchor, rect: rect)
         menu.addItem(root)
     }
 
-    @objc private func setOpacityAction(_ sender: NSMenuItem) {
-        guard let info = sender.representedObject as? [String: Any],
-              let id = info["id"] as? String, let v = info["value"] as? Double else { return }
-        Settings.shared.setOpacity(v, for: id)
-        Self.log("[appearance] \(id) 透明度 → \(Int(v * 100))%")
-    }
-
-    @objc private func setBackgroundAction(_ sender: NSMenuItem) {
-        guard let info = sender.representedObject as? [String: Any],
-              let id = info["id"] as? String else { return }
-        if info["value"] is NSNull {
-            Settings.shared.setBackground(nil, for: id)       // 跟随全局
-            Self.log("[bg] \(id) 背景 → 跟随全局")
-        } else if let key = info["value"] as? String {
-            Settings.shared.setBackground(key, for: id)
-            Self.log("[bg] \(id) 背景 → \(BackgroundCatalog.label(for: key))")
-        }
-    }
-
-    @objc private func setThemeAction(_ sender: NSMenuItem) {
-        guard let info = sender.representedObject as? [String: Any],
-              let id = info["id"] as? String, let v = info["value"] as? String else { return }
-        Settings.shared.setTheme(v, for: id)
-        Self.log("[appearance] \(id) 主题 → \(v)")
-    }
-
-    @objc private func togglePinAction(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String,
-              let panel = NoteWindowManager.shared.panel(for: id) else { return }
-        panel.setPinnedOnTop(!panel.isPinnedOnTop)
-        Self.log("[appearance] \(id) 置顶 → \(panel.isPinnedOnTop)")
-    }
-
-    private func withHTML(_ body: @escaping (String?, String) -> Void) {
-        guard let id = NoteWindowManager.shared.activeNoteID else { return }
-        NoteWindowManager.shared.requestHTML(for: id) { html in
-            body(html, id)
-        }
-    }
-
-    @objc private func exportRTF() {
-        withHTML { html, id in
-            guard let html, let rtf = NoteExporter.rtfData(fromHTML: html) else {
-                Self.log("[export] RTF 转换失败"); return
-            }
-            if let url = NoteExporter.write(rtf, suggestedName: id, type: "rtf") {
-                Self.log("[export] 已导出 \(url.path)")
-            }
-        }
-    }
-
-    @objc private func copyRichText() {
-        withHTML { html, id in
-            guard let html else { return }
-            let plain = NoteExporter.plainText(fromHTML: html) ?? NoteStore.shared.load(id)
-            NoteExporter.copyRichText(html: html, plainFallback: plain)
-            Self.log("[export] \(id) 已复制为富文本")
-        }
-    }
-
-    @objc private func copyMarkdown() {
-        guard let id = NoteWindowManager.shared.activeNoteID else { return }
-        NoteStore.shared.flush()
-        let md = NoteStore.shared.load(id)
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(md, forType: .string)
-        Self.log("[export] \(id) 已复制为 Markdown")
-    }
-
     @objc private func openNotesFolder() {
+        guard MeetingPrivacyShield.allowsSensitivePresentation else { return }
         NSWorkspace.shared.open(NoteStore.shared.root)
     }
 
@@ -1910,7 +1979,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                 Self.log("[paste-probe] 发送 ⌘V")
-                NSApp.sendAction(Selector(("paste:")), to: nil, from: nil)
+                NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
 
                 // 防抖 0.4s，多等一会儿
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
@@ -1938,7 +2007,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - 遮罩 Space 探针
 
-    private func runOverlayProbe(after delay: Double) {
+    @MainActor private func runOverlayProbe(after delay: Double) {
         Self.log("[probe] \(Int(delay)) 秒后拉遮罩；当前前台 App = "
                + "\(NSWorkspace.shared.frontmostApplication?.localizedName ?? "?")")
 
@@ -1947,7 +2016,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Self.log("[probe] 拉遮罩前：前台=\(before) 本App活跃=\(NSApp.isActive)")
 
             var afterOverlay = ""
-            var pinnedPanel: PinnedImagePanel?
             var escCancelled = false
 
             // ── 阶段1：验证「不激活 App」之后键盘还收不收得到 ──
@@ -1979,7 +2047,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
 
-            func startPhase2(_ unused: inout Bool) {
+            @MainActor func startPhase2(_ unused: inout Bool) {
             CaptureOverlay.shared.begin { rect in
                 guard let rect else {
                     Self.log("[probe] 遮罩被取消")
@@ -1994,7 +2062,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             return
                         }
                         let ns = NSImage(cgImage: image, size: rect.size)
-                        pinnedPanel = PinnedImageManager.shared.pin(ns, sourceRect: rect)
+                        PinnedImageManager.shared.pin(ns, sourceRect: rect)
                         Self.log("[probe] 已出图 \(image.width)×\(image.height) 像素")
                     }
                 }
@@ -2241,123 +2309,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return out
     }
 
-    // MARK: - 按住内容区空白拖动窗口
-    //
-    // 用按下时的 DOM 命中结果区分空白拖动和正文选字。WebKit 异步回传时，
-    // 先保留原始窗口位置和最新鼠标坐标，以覆盖快速按下、拖动和松手。
+    // MARK: - Note window pointer routing
 
     private var dragMonitor: Any?
-    private struct ContentDrag {
-        let id = UUID()
-        weak var panel: NotePanel?
-        let startMouse: NSPoint
-        let startOrigin: NSPoint
-        var isBlank: Bool?
-        var latestPoint: NSPoint?
-        var released = false
-        var moved = false
-    }
-    private var contentDrag: ContentDrag?
-
-    /// 位移小于这个值当成单击，不吞事件 —— 免得影响正常的点选和放光标
-    static let contentDragThreshold: CGFloat = 3
 
     private func installContentDragMonitor() {
+        guard dragMonitor == nil else { return }
         dragMonitor = NSEvent.addLocalMonitorForEvents(
-            matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
+            matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .keyDown]
         ) { [weak self] event in
-            guard let self, let panel = event.window as? NotePanel else { return event }
-            let point = panel.convertPoint(toScreen: event.locationInWindow)
-
+            let manager = NoteWindowManager.shared
             switch event.type {
             case .leftMouseDown:
-                self.endContentDrag()
-                self.checkContentDragHit(panel: panel, at: event.locationInWindow, screenPoint: point)
-                return event
+                manager.cancelFrameInteraction()
+                guard event.clickCount == 1, event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+                      let panel = event.window as? NotePanel, !panel.isCollapsed,
+                      let editor = panel.editorView, let webView = editor.webView else { return event }
+                let point = webView.convert(event.locationInWindow, from: nil)
+                if editor.canBeginBlankDrag(at: point) {
+                    manager.beginFrameMove(panel, source: .editorBlank, at: NSEvent.mouseLocation)
+                }
 
             case .leftMouseDragged:
-                guard self.contentDrag?.panel === panel else { return event }
-                self.contentDrag?.latestPoint = point
-                return self.updateContentDrag(to: point) ? nil : event
+                if manager.updateFrameMove(to: NSEvent.mouseLocation) { return nil }
 
             case .leftMouseUp:
-                guard self.contentDrag?.panel === panel else { return event }
-                self.contentDrag?.latestPoint = point
-                self.contentDrag?.released = true
-                guard self.contentDrag?.isBlank == true else { return event }
-                self.updateContentDrag(to: point)
-                self.endContentDrag()
-                return event
+                manager.finishFrameMove(at: NSEvent.mouseLocation)
+
+            case .keyDown:
+                let viewWindow = event.window ?? NSApp.keyWindow
+                if let recorder = viewWindow?.firstResponder as? FloatingBallShortcutField, recorder.isRecording {
+                    recorder.keyDown(with: event)
+                    return nil
+                }
+                if FloatingBallShortcut.isLocalToggle(event), viewWindow?.isKeyWindow == true,
+                   viewWindow?.isVisible == true {
+                    if !event.isARepeat { self?.toggleFloatingBall() }
+                    return nil
+                }
+                if event.keyCode == 53,
+                   event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+                   EdgeTabs.shared.cancelArrangementFromKey(in: viewWindow) { return nil }
+                if event.keyCode == 53, let panel = event.window as? NotePanel,
+                   event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+                   manager.cancelFrameInteraction(for: panel, onlyTracking: true) {
+                    return nil
+                }
 
             default:
-                return event
+                break
             }
+            return event
         }
-    }
-
-    private func checkContentDragHit(panel: NotePanel, at point: NSPoint, screenPoint: NSPoint) {
-        guard !panel.isCollapsed, let editor = panel.editorView,
-              let webView = editor.webView else { return }
-        let local = webView.convert(point, from: nil)
-        guard webView.bounds.contains(local) else { return }
-
-        beginContentDrag(panel: panel, at: screenPoint, isBlank: nil)
-        guard let id = contentDrag?.id else { return }
-        let x = local.x - webView.bounds.minX
-        let y = webView.isFlipped ? local.y - webView.bounds.minY : webView.bounds.maxY - local.y
-        editor.evaluate("window.FloatNotes?.isBlankAt(\(x), \(y)) === true") { [weak self, weak panel] result in
-            guard let self, let drag = self.contentDrag, drag.id == id else { return }
-            guard let panel, panel.isVisible, !panel.isCollapsed,
-                  NoteWindowManager.shared.panel(for: panel.noteID) === panel,
-                  result as? Bool == true else {
-                self.contentDrag = nil
-                return
-            }
-            self.contentDrag?.isBlank = true
-            if let latest = drag.latestPoint { self.updateContentDrag(to: latest) }
-            if drag.released { self.endContentDrag() }
-        }
-    }
-
-    private func beginContentDrag(panel: NotePanel, at point: NSPoint, isBlank: Bool? = true) {
-        contentDrag = ContentDrag(panel: panel, startMouse: point, startOrigin: panel.frame.origin,
-                                  isBlank: isBlank)
-    }
-
-    /// 回传 true 表示这次拖动已被接管（调用方应把事件吞掉）
-    @discardableResult
-    func updateContentDrag(to point: NSPoint) -> Bool {
-        guard let d = contentDrag, d.isBlank == true, let panel = d.panel,
-              !panel.isCollapsed else { return false }
-        let dx = point.x - d.startMouse.x
-        let dy = point.y - d.startMouse.y
-
-        if !d.moved {
-            guard abs(dx) > Self.contentDragThreshold || abs(dy) > Self.contentDragThreshold else {
-                return false          // 还没越过阈值，交给 WebView 自己处理
-            }
-            contentDrag?.moved = true
-        }
-        panel.setFrameOrigin(NSPoint(x: d.startOrigin.x + dx, y: d.startOrigin.y + dy))
-        return true
-    }
-
-    func endContentDrag() {
-        guard let d = contentDrag else { return }
-        contentDrag = nil
-        guard d.moved, let panel = d.panel else { return }
-
-        // 夹回屏幕内（位置会被 windowDidMove 顺手存下来）
-        guard let screen = panel.screen ?? NSScreen.main else { return }
-        let v = screen.visibleFrame
-        var f = panel.frame
-        let x = min(max(f.origin.x, v.minX), max(v.minX, v.maxX - f.width))
-        let y = min(max(f.origin.y, v.minY), max(v.minY, v.maxY - f.height))
-        if x != f.origin.x || y != f.origin.y {
-            f.origin = NSPoint(x: x, y: y)
-            panel.setFrame(f, display: true)
-        }
-        Self.log("[window] 编辑区空白拖动 \(panel.noteID) → \(NSStringFromPoint(panel.frame.origin))")
     }
 
     // MARK: - 自检（M1 全链路）
@@ -2368,13 +2371,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var finished = false
     private var started = false
+    private var selftestEditorReadyObserver: NSObjectProtocol?
     private var domProbe: String?
     private var firstPass = ""
     private var problems: [String] = []
     private var baselineMB: Double = 0
 
     private static let selftestMarkdown = """
-    # 悬浮笔记自检
+    # 悬页自检
 
     这是一段**加粗**文字，还有 `行内代码`。
 
@@ -2404,7 +2408,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let others = NSRunningApplication.runningApplications(withBundleIdentifier: bid)
                 .filter { $0.processIdentifier != me }
             if !others.isEmpty {
-                Self.log("[selftest] ✗ 检测到还有 \(others.count) 个悬浮笔记实例在运行"
+                Self.log("[selftest] ✗ 检测到还有 \(others.count) 个悬页实例在运行"
                        + "（PID \(others.map { String($0.processIdentifier) }.joined(separator: ", "))）")
                 Self.log("[selftest]   两个实例共用文档目录与偏好设置，会互相干扰。")
                 Self.log("[selftest]   请先退出正在运行的实例，再执行自检。")
@@ -2433,13 +2437,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Self.log(String(format: "[selftest] 基线内存 %.1f MB", baselineMB))
 
         // 只在第一个编辑器就绪时启动，否则后面每开一个窗口都会重跑一遍自检
-        var token: NSObjectProtocol?
-        token = NotificationCenter.default.addObserver(
+        selftestEditorReadyObserver = NotificationCenter.default.addObserver(
             forName: .floatNotesEditorReady, object: nil, queue: .main
         ) { [weak self] _ in
             guard let self, !self.started else { return }
             self.started = true
-            if let token { NotificationCenter.default.removeObserver(token) }
+            self.stopObservingSelftestEditorReady()
             self.stage2()
         }
 
@@ -2573,7 +2576,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             problems.append("DOM 探针无返回")
         }
 
-        for needle in ["悬浮笔记自检", "加粗", "未完成待办", "已完成待办", "code block"] {
+        for needle in ["悬页自检", "加粗", "未完成待办", "已完成待办", "code block"] {
             if !saved.contains(needle) { problems.append("落盘缺少「\(needle)」") }
         }
 
@@ -2772,7 +2775,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !NoteSearch.search("绝不存在的词xyz").isEmpty { problems.append("搜索：无关词不该有结果") }
 
         // C. 附件回收（试运行）
-        let gc = AttachmentGC.collect(dryRun: true)
+        let gc = MainActor.assumeIsolated { AttachmentGC.collect(dryRun: true) }
         Self.log("[selftest] 附件回收(dry): 笔记 \(gc.scannedNotes) 篇 / 附件 \(gc.totalAttachments) 个 / 孤儿 \(gc.removed) 个")
         if gc.scannedNotes < 1 { problems.append("附件回收：扫描不到笔记") }
 
@@ -3494,17 +3497,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let start = NSPoint(x: 1234, y: 567)
         let originBefore = panel.frame.origin
 
-        beginContentDrag(panel: panel, at: start)
+        let manager = NoteWindowManager.shared
+        manager.beginFrameMove(panel, source: .editorBlank, at: start)
 
         // 1px 位移属于单击，不该移动窗口，也不该吞事件
-        let tiny = updateContentDrag(to: NSPoint(x: start.x + 1, y: start.y + 1))
+        let tiny = manager.updateFrameMove(to: NSPoint(x: start.x + 1, y: start.y + 1))
         let afterTiny = panel.frame.origin
         Self.log("[selftest] 1px 位移：接管=\(tiny) 窗口位移=(\(afterTiny.x - originBefore.x), \(afterTiny.y - originBefore.y))")
         if tiny { problems.append("1px 位移就被当成拖动，会误伤点选") }
         if afterTiny != originBefore { problems.append("1px 位移不该移动窗口") }
 
         // 越过阈值后应精确跟随（往右下拖，避开系统约束）
-        let took = updateContentDrag(to: NSPoint(x: start.x + 90, y: start.y - 40))
+        let took = manager.updateFrameMove(to: NSPoint(x: start.x + 90, y: start.y - 40))
         let after = panel.frame.origin
         let dx = after.x - originBefore.x, dy = after.y - originBefore.y
         Self.log(String(format: "[selftest] 越过阈值后：接管=%@ 位移=(%.0f, %.0f)，期望 (90, -40)",
@@ -3514,7 +3518,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             problems.append(String(format: "窗口位移不对（%.0f, %.0f），期望 (90, -40)", dx, dy))
         }
 
-        endContentDrag()
+        manager.finishFrameMove(at: NSPoint(x: start.x + 90, y: start.y - 40))
         panel.setFrame(NSRect(origin: originBefore, size: panel.frame.size), display: false)
 
         stage18()
@@ -3533,8 +3537,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             finish(ok: false, reason: problems.joined(separator: "; ")); return
         }
         let subItems = main.items.compactMap { $0.submenu?.items }.flatMap { $0 }
-        let pasteItem = subItems.first { $0.action == Selector(("paste:")) }
-        let copyItem = subItems.first { $0.action == Selector(("copy:")) }
+        let pasteItem = subItems.first { $0.action == #selector(NSText.paste(_:)) }
+        let copyItem = subItems.first { $0.action == #selector(NSText.copy(_:)) }
         Self.log("[selftest] 主菜单 \(main.items.count) 个顶级菜单；"
                + "复制=⌘\(copyItem?.keyEquivalent.uppercased() ?? "无") "
                + "粘贴=⌘\(pasteItem?.keyEquivalent.uppercased() ?? "无")")
@@ -3569,17 +3573,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
 
             // 响应链上到底有没有人能处理 paste:（没有的话菜单项会是灰的）
-            let target = NSApp.target(forAction: Selector(("paste:")), to: nil, from: nil)
+            let target = NSApp.target(forAction: #selector(NSText.paste(_:)), to: nil, from: nil)
             Self.log("[selftest] paste: 的响应者 = "
                    + (target.map { String(describing: type(of: $0)) } ?? "无")
                    + "；本 App 是否前台=\(NSApp.isActive) 窗口是否 key=\(panel.isKeyWindow)")
 
-            let focused = editor.evaluate("document.activeElement ? document.activeElement.className || document.activeElement.tagName : 'none'")
-            _ = focused
-
             if target == nil { self.problems.append("响应链上没有对象能处理 paste:") }
 
-            NSApp.sendAction(Selector(("paste:")), to: nil, from: nil)
+            NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
 
             // ★ 轮询等粘贴生效，不再赌固定秒数。
             //   WebKit 的剪贴板操作是异步的，而且**重新构建后的第一次运行特别慢**
@@ -3599,11 +3600,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     if !ok { self.problems.append("⌘V 粘贴没有进入编辑器") }
 
                     // C. 复制回环：全选 → 复制 → 剪贴板里应该出现刚才粘进去的内容
-                    NSApp.sendAction(Selector(("selectAll:")), to: nil, from: nil)
+                    NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                         // 先清空，确认剪贴板里真的是这次复制写进去的
                         pb.clearContents()
-                        NSApp.sendAction(Selector(("copy:")), to: nil, from: nil)
+                        NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: nil)
 
                         // ★ 轮询而不是死等。
                         //   WebKit 的复制是**异步**的：copy: 返回时剪贴板往往还是空的，
@@ -3617,7 +3618,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                 Self.log("[selftest] 复制回环：剪贴板已拿到编辑器内容（\(copied.count) 字符）")
                                 PasteboardSnapshot.restore(savedClipboard)
                                 Self.log("[pboard] 已还原剪贴板 \(savedClipboard.count) 项")
-                                self.stage19()
+                                MainActor.assumeIsolated { self.stage19() }
                                 return
                             }
                             if Date() > deadline {
@@ -3637,7 +3638,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                     self.problems.append("⌘C 复制没有写进剪贴板")
                                     PasteboardSnapshot.restore(savedClipboard)
                                     Self.log("[pboard] 已还原剪贴板 \(savedClipboard.count) 项")
-                                    self.stage19()
+                                    MainActor.assumeIsolated { self.stage19() }
                                 }
                                 return
                             }
@@ -3689,7 +3690,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return total >= 100 ? Double(matched) / Double(total) * 100 : 0
     }
 
-    private func stage19() {
+    @MainActor private func stage19() {
         guard !finished else { return }
         Self.log("[selftest] 阶段19 · 截图固定")
 
@@ -3714,7 +3715,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var confirmedRect: NSRect?
 
-    private func stage19Overlay() {
+    @MainActor private func stage19Overlay() {
         guard !finished else { return }
         let active = CaptureOverlay.shared.isActive
         Self.log("[selftest] 框选遮罩可见 = \(active)")
@@ -3802,7 +3803,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// C. 截取 —— 拿悬浮球当参照物：它位置已知、颜色又很好认，
     ///    正好用来验证「Cocoa 坐标 → 屏幕点坐标」这步换算对不对。
-    private func stage19Capture(rescued: Bool = false) {
+    @MainActor private func stage19Capture(rescued: Bool = false) {
         guard !finished else { return }
 
         // 悬浮球在这里只是「参照物」：位置已知、颜色好认，用来验证坐标换算。
@@ -3889,12 +3890,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func checkWindowSharing(panel: PinnedImagePanel, nsImage: NSImage) {
         guard let note = NoteWindowManager.shared.panel(for: Self.selftestID), let ball = ballPanel else {
-            problems.append("投屏隐私测试缺少笔记窗或悬浮球")
+            problems.append("本地窗口属性测试缺少笔记窗或悬浮球")
             continuePinnedImageTest(nsImage)
             return
         }
         let toast = CaptureToast.shared
-        toast.show("投屏隐私自检")
+        toast.show("本地窗口属性自检")
         let windows: [NSWindow] = [note, panel, ball] + [toast.panel].compactMap { $0 }
         let sharingStates: () -> [Int?] = {
             let entries = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] ?? []
@@ -3910,7 +3911,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toggleScreenSharePrivacy()
         let privateStates = windows.map(\.sharingType)
         let cgStates = sharingStates()
-        let newNote = NotePanel(noteID: "投屏隐私自检", frame: note.frame)
+        let newNote = NotePanel(noteID: "本地窗口属性自检", frame: note.frame)
         let newPin = PinnedImageManager.shared.pin(nsImage, sourceRect: nil)
         let newPrivate = newNote.sharingType == .none && newPin.sharingType == .none
         newNote.close()
@@ -3922,9 +3923,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toast.hide()
         let privateOK = windows.count == 4 && privateStates.allSatisfy { $0 == .none } && newPrivate
         let publicOK = before.allSatisfy { $0 == .readOnly } && after.allSatisfy { $0 == .readOnly }
-        Self.log("[selftest] 投屏隐私（笔记/钉图/球/提示）：隐藏=\(privateOK) 恢复=\(publicOK) "
+        Self.log("[selftest] 本地窗口属性（笔记/钉图/球/提示）：过滤标记=\(privateOK) 恢复=\(publicOK) "
                  + "CG窗口共享状态=\(cgStates.map { $0 ?? -1 }) → \(cgRestored.map { $0 ?? -1 })")
-        if !privateOK || !publicOK { problems.append("投屏隐私未同步到已有或新建窗口") }
+        if !privateOK || !publicOK { problems.append("本地截图过滤属性未同步到已有或新建窗口") }
         continuePinnedImageTest(nsImage)
     }
 
@@ -4069,7 +4070,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Self.log("[selftest] 粘贴前状态：isActive=\(NSApp.isActive) "
                    + "keyWindow=「\(NSApp.keyWindow?.title ?? "无")」 "
                    + "本窗口是 key=\(panel.isKeyWindow) 可见=\(panel.isVisible)")
-            NSApp.sendAction(Selector(("paste:")), to: nil, from: nil)
+            NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
 
             DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
                 // 先把实际生成了哪些块打出来，再判断 —— 免得选择器写错就误判功能坏了
@@ -4763,9 +4764,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func stopObservingSelftestEditorReady() {
+        guard let observer = selftestEditorReadyObserver else { return }
+        NotificationCenter.default.removeObserver(observer)
+        selftestEditorReadyObserver = nil
+    }
+
     private func finish(ok: Bool, reason: String) {
         guard !finished else { return }
         finished = true
+        stopObservingSelftestEditorReady()
 
         // 别再抢用户的前台了，自检结束就把看门狗关掉
         frontmostWatchdog?.invalidate()
@@ -4779,6 +4787,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // ★ 关键：UserDefaults 的写入是异步的，而下面用的是 exit()，
         //   不走 NSApplication 的正常退出流程。不强制落盘的话，
         //   还原后的值还没写进磁盘进程就没了，磁盘上会残留测试中途写的值。
+        NoteStore.shared.flushFrameSaves()
         UserDefaults.standard.synchronize()
 
         Self.log("[selftest] 窗口诊断:\n\(NoteWindowManager.shared.diagnostics())")
