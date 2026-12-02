@@ -233,7 +233,6 @@ struct SettingsView: View {
     @ObservedObject var model: SettingsModel
     @State private var showAPIKey = false
     @State private var ballShortcut = FloatingBallShortcut.preference
-    @State private var earStyle = EdgeEarStyle.tornPaper
 
     var body: some View {
         Form {
@@ -361,15 +360,9 @@ struct SettingsView: View {
             }
 
             Section {
-                Picker(L10n.text("标签材质"), selection: Binding(get: { earStyle }, set: { style in
-                    if EdgeTabs.shared.setEarStyle(style) { earStyle = style }
-                })) {
-                    ForEach(EdgeEarStyle.allCases, id: \.self) { style in
-                        Text(style.localizedTitle).tag(style)
-                    }
-                }
-                Text(L10n.text("材质会应用到侧边标签、收口耳和窥视卡。"))
-                    .font(.caption).foregroundStyle(.secondary)
+                SettingsEdgeAppearancePicker()
+                    .frame(maxWidth: .infinity)
+                    .frame(height: EdgeAppearancePicker.preferredHeight)
             } header: {
                 Label(L10n.text("侧边索引标签"), systemImage: "sidebar.right")
             }
@@ -406,10 +399,6 @@ struct SettingsView: View {
         .frame(width: 520, height: 860)
         .onAppear {
             model.refreshLoginStatus()
-            earStyle = EdgeTabs.shared.preferences?.earStyle ?? .tornPaper
-        }
-        .onReceive(NotificationCenter.default.publisher(for: EdgeTabs.earStyleDidChange)) { _ in
-            earStyle = EdgeTabs.shared.preferences?.earStyle ?? .tornPaper
         }
         .onChange(of: ballShortcut) { _, choice in FloatingBallShortcut.preference = choice }
         .onReceive(NotificationCenter.default.publisher(for: Settings.didChange)) { _ in
@@ -573,6 +562,27 @@ final class SettingsWindowController {
     private var window: NSWindow?
     private let model = SettingsModel()
 
+    private var edgeAppearanceWindow: NSWindow?
+
+    @MainActor func showEdgeAppearance() {
+        guard MeetingPrivacyShield.allowsSensitivePresentation else { return }
+        if edgeAppearanceWindow == nil {
+            let picker = EdgeTabs.shared.makeAppearancePicker()
+            let size = picker.intrinsicContentSize
+            let bounds = NSRect(x: 0, y: 0, width: size.width + 40, height: size.height + 32)
+            let panel = MeetingSensitiveWindow(contentRect: bounds, styleMask: [.titled, .closable],
+                                               backing: .buffered, defer: false)
+            panel.title = L10n.text("边签外观（全局）")
+            panel.isReleasedWhenClosed = false
+            picker.frame = bounds.insetBy(dx: 20, dy: 16)
+            panel.contentView?.addSubview(picker)
+            panel.center()
+            edgeAppearanceWindow = panel
+        }
+        edgeAppearanceWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     func showAppearanceDefaults() {
         guard let anchor = window?.contentView else { return }
         let point = NSPoint(x: anchor.bounds.midX, y: anchor.bounds.midY)
@@ -629,6 +639,11 @@ final class SettingsWindowController {
         w.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
+}
+
+private struct SettingsEdgeAppearancePicker: NSViewRepresentable {
+    func makeNSView(context: Context) -> EdgeAppearancePicker { EdgeTabs.shared.makeAppearancePicker() }
+    func updateNSView(_ picker: EdgeAppearancePicker, context: Context) {}
 }
 
 private struct FloatingBallShortcutRecorder: NSViewRepresentable {

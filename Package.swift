@@ -7,7 +7,12 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "FloatNotes",
-            path: "Sources/FloatNotes"
+            path: "Sources/FloatNotes",
+            resources: [
+                .copy("Resources/EdgeTabPaperGrain.png"),
+                .copy("Resources/EdgeTabHills.png"),
+                .copy("Resources/EdgeTabBambooStone.png"),
+            ]
         )
     ]
 )

@@ -19,6 +19,15 @@ enum EdgeLayoutCheck {
         let standard = EdgeTabLayout.Display(key: "main", frame: mainFrame, visibleFrame: dock,
             safeFrame: CGRect(x: 54, y: 0, width: 1426, height: 937), isMain: true, scale: 2)
         let single = EdgeTabLayout.Topology(displays: [standard])
+        for (label, height): (String, CGFloat) in [("复 盘", 78), ("今日工作", 98), ("abcdefghijk", 148)] {
+            let spine = single.layout(items: [tab(0, label: label)], anchors: [:], minimal: false, showTail: false)
+            require(spine.first?.tabs.first?.frame.height == height, "spine height fits the upright caption: \(label)")
+        }
+        let fullRail = single.layout(items: (0..<7).map { tab($0) }, anchors: [:], minimal: false,
+                                     showTail: true, presentation: .horizontalWave)[0]
+        require(fullRail.tabs.last!.frame.intersection(fullRail.overflowFrame!).height == 6 &&
+                fullRail.overflowFrame!.intersection(fullRail.tailFrame!).height == 6,
+                "the overflow and launcher sit in the same stack as the six papers")
         let items = (0..<10).map { tab($0, edge: $0.isMultiple(of: 2) ? .left : .right) }
         let columns = single.layout(items: items, anchors: [:], minimal: false, showTail: true)
         let placements = columns.flatMap(\.tabs)
@@ -28,11 +37,10 @@ enum EdgeLayoutCheck {
                 "overflow forms one +N row")
         require(columns.filter { $0.tailFrame != nil }.count == 1, "one launcher tail per screen")
         let bodyRects = placements.map(\.frame) + columns.compactMap(\.overflowFrame) + columns.compactMap(\.tailFrame)
-        for (index, frame) in bodyRects.enumerated() {
+        for frame in bodyRects {
             require(frame.width == 30, "the default vertical spine rests at 30 pt")
-            require(frame.minX >= 54 + 12 && frame.maxX <= 1480 - 12, "side Dock and activation corridor")
+            require(frame.minX >= 54 + 12 && frame.maxX <= 1480, "left Dock and uncovered right boundary")
             require(frame.minY >= 80 && frame.maxY <= 937 - 80, "corner and notch clearance")
-            require(!bodyRects.dropFirst(index + 1).contains { $0.intersects(frame) }, "separate hit rectangles")
         }
         let ribbons = single.layout(items: items, anchors: [:], minimal: false, showTail: true, earStyle: .ribbonBookmark)
         require(ribbons.flatMap(\.hitFrames).allSatisfy { $0.width == 30 }, "material does not change live spine width")
@@ -43,16 +51,13 @@ enum EdgeLayoutCheck {
         for column in ribbons {
             let frames = column.hitFrames.sorted { $0.maxY > $1.maxY }
             for (top, bottom) in zip(frames, frames.dropFirst()) {
-                require(top.minY - bottom.maxY == 6, "rows leave an unclaimed six-point gap")
+                require(top.minY - bottom.maxY == -8, "adjacent spines share an eight-point band")
             }
             for frame in frames {
                 let inset = column.edge == .left ? frame.minX - standard.safeFrame.minX : standard.safeFrame.maxX - frame.maxX
-                require(inset == 12, "outward edge clearance is mirrored")
+                require(inset == (column.edge == .left ? 12 : 0), "only the side occupied by the Dock keeps a corridor")
             }
         }
-        let left = columns.first { $0.edge == .left }!
-        let inGap = CGPoint(x: left.frame.midX, y: left.tabs[0].frame.minY - 2)
-        require(left.frame.contains(inGap) && !bodyRects.contains { $0.contains(inGap) }, "column gaps stay unclaimed")
         let minimal = single.layout(items: items, anchors: [:], minimal: true, showTail: false).flatMap(\.tabs)
         require(minimal.count == 6 && minimal.allSatisfy { $0.frame.width == 12 && $0.frame.height == 44 },
                 "minimal tabs keep 12 × 44 pt")
@@ -115,6 +120,28 @@ enum EdgeLayoutCheck {
         let stage = EdgeTabLayout.Topology(displays: [standard], stageManagerEnabled: true)
         require(stage.layout(items: [tab(0, edge: .left)], anchors: [:], minimal: false, showTail: false)[0].edge == .right,
                 "unavailable left Stage Manager edge falls back to right")
+        let openDisplay = EdgeTabLayout.Display(key: "main", frame: mainFrame, visibleFrame: mainFrame, isMain: true)
+        let open = EdgeTabLayout.Topology(displays: [openDisplay])
+        let openColumns = open.layout(items: items, anchors: [:], minimal: false, showTail: true,
+                                      presentation: .horizontalWave)
+        for column in openColumns {
+            require(column.hitFrames.allSatisfy { column.edge == .left ? $0.minX == mainFrame.minX : $0.maxX == mainFrame.maxX },
+                    "all ear types sit flush with uncovered physical edges")
+            let ear = column.tabs[0].frame
+            let peek = open.pageFrame(near: ear, edge: column.edge, displayKey: "main", width: 280, height: 225,
+                                      presentation: .horizontalWave, peek: true)!
+            require((column.edge == .left ? peek.minX - ear.maxX : ear.minX - peek.maxX) == 10,
+                    "at rest the peek follows the ear's actual inner edge")
+        }
+        for dockEdge in EdgeTabSide.allCases {
+            let hiddenDock = EdgeTabLayout.Topology(displays: [openDisplay], autoHiddenDockEdge: dockEdge)
+            let columns = hiddenDock.layout(items: [tab(0, edge: .left), tab(1, edge: .right)],
+                                            anchors: [:], minimal: false, showTail: false)
+            require(columns.count == 2 && columns.allSatisfy { column in
+                let gap = column.edge == .left ? column.frame.minX - mainFrame.minX : mainFrame.maxX - column.frame.maxX
+                return gap == (column.edge == dockEdge ? 12 : 0)
+            }, "a side Dock can still reveal when its hidden frame reports no horizontal inset")
+        }
         let code = EdgeTabLayout.Topology(displays: [standard], frontmostBundleID: "com.microsoft.VSCode")
         let codeColumn = code.layout(items: [tab(0, edge: .left)], anchors: [:], minimal: false, showTail: false)[0]
         require(codeColumn.edge == .right && codeColumn.frame.minY > standard.safeFrame.minY + 80,
@@ -147,6 +174,25 @@ enum EdgeLayoutCheck {
                 Set(externalItems.map(\.tabID)), "offline fallback preserves preferred IDs and does not displace main tabs")
         require(online == topology.layout(items: items + externalItems, anchors: ["east-port": externalAnchor],
                                            minimal: false, showTail: true), "reconnect reproduces the original columns")
+        let upperNeighborFrame = CGRect(x: mainFrame.maxX, y: 580, width: 960, height: 720)
+        let upperNeighbor = EdgeTabLayout.Display(key: "upper", frame: upperNeighborFrame, visibleFrame: upperNeighborFrame)
+        let partialSeam = EdgeTabLayout.Topology(displays: [openDisplay, upperNeighbor])
+        let nearTop = DisplayAnchor(libraryID: library, displayKey: "main", normalizedY: 0.35)
+        let seamRows = partialSeam.layout(items: (0..<4).map { tab($0) }, anchors: ["main": nearTop],
+                                          minimal: false, showTail: false, presentation: .horizontalWave)[0].tabs
+        require(seamRows.contains { $0.frame.minY < 580 && $0.frame.maxY > 580 } &&
+                seamRows.contains { $0.frame.maxY < 580 }, "fixture spans the end of the shared display edge")
+        for placement in seamRows {
+            let frame = placement.frame
+            require(frame.maxX == mainFrame.maxX - (frame.maxY > 580 ? 12 : 0),
+                    "only rows alongside the neighbor reserve the shared seam, including a straddling row")
+        }
+        for (y, expectedX): (CGFloat, CGFloat) in [(400, mainFrame.maxX), (700, mainFrame.maxX - 12)] {
+            let candidate = partialSeam.attachmentCandidate(pointer: CGPoint(x: mainFrame.maxX - 1, y: y),
+                frame: CGRect(x: mainFrame.maxX - 360, y: y, width: 360, height: 225), presentation: .horizontalWave)
+            require(candidate?.previewFrame.maxX == expectedX && candidate?.previewFrame.height == 38,
+                    "the attachment ghost follows local seam geometry and uses the note row height")
+        }
         var scopedExternal = externalItems
         for index in scopedExternal.indices {
             scopedExternal[index].boundAppBundleIDs = index.isMultiple(of: 2) ? ["com.figma.desktop"] : ["com.google.chrome"]
@@ -229,7 +275,7 @@ enum EdgeLayoutCheck {
             (.horizontalWave, 18, 196, 38),
             (.horizontalDrawer, 128, 196, 34),
             (.horizontalGlass, 120, 188, 32),
-            (.verticalSpine, 30, 36, 48),
+            (.verticalSpine, 30, 42, 78),
         ] {
             let perSide = single.layout(items: [tab(100, edge: .left), tab(101, edge: .right)],
                                         anchors: [:], minimal: false, showTail: false, presentation: presentation)
@@ -237,17 +283,34 @@ enum EdgeLayoutCheck {
             let left = perSide.first { $0.edge == .left }!.tabs[0].frame
             let right = perSide.first { $0.edge == .right }!.tabs[0].frame
             require(left.size == CGSize(width: rest, height: height) && right.size == left.size &&
-                    left.minY == right.minY && left.minX - standard.safeFrame.minX == standard.safeFrame.maxX - right.maxX,
-                    "rest window matches declared geometry and mirrors at the safe boundary")
+                    left.minY == right.minY && left.minX == standard.safeFrame.minX + 12 && right.maxX == standard.safeFrame.maxX,
+                    "rest windows share dimensions and separately respect the Dock and the open edge")
             let packed = single.layout(items: items, anchors: [:], minimal: false,
                                        showTail: true, presentation: presentation)
             require(packed.flatMap(\.tabs).count == 6 && packed.flatMap(\.overflow).count == 4,
                     "the shape does not change the per-screen tab or overflow limits")
             let controls = packed.flatMap { [$0.overflowFrame, $0.tailFrame].compactMap { $0 } }
-            require(controls.count == 2 && controls.allSatisfy { $0.width == presentation.widths(isControl: true).rest },
-                    "overflow and launcher have their exact rest hit widths")
-            require(!presentation.isHorizontal || presentation.widths(isControl: true).pull == 84,
-                    "horizontal controls must fit the 84-point cap")
+            for column in packed {
+                let frames = column.hitFrames
+                for (index, frame) in frames.enumerated() {
+                    if index + 1 < frames.count {
+                        require(frame.intersection(frames[index + 1]).height == (presentation.isHorizontal ? 6 : 8),
+                                "only the adjacent margins share a band")
+                    }
+                    require(!frames.dropFirst(index + 2).contains { $0.intersects(frame) },
+                            "a paper cannot cover the next-but-one bookmark")
+                    require(frames.filter { $0.contains(CGPoint(x: frame.midX, y: frame.midY)) }.count == 1,
+                            "every bookmark has its own exposed centre")
+                }
+            }
+            let controlHeight: CGFloat = presentation.isHorizontal ? max(28, presentation.height - 6) : 44
+            require(controls.count == 2 && controls.allSatisfy {
+                $0.width == presentation.widths(isControl: true).rest && $0.height == controlHeight
+            }, "overflow and launcher have their exact rest hit widths and reference heights")
+            if presentation.isHorizontal {
+                require(presentation.widths(isControl: true).pull == max(84, rest),
+                        "controls retain a readable resting width in the drawer and glass presentations")
+            }
 
             let grownLeft = single.expandedEarFrame(from: left, edge: .left, displayKey: "main", width: maximum)
             let grownRight = single.expandedEarFrame(from: right, edge: .right, displayKey: "main", width: maximum)
@@ -283,7 +346,7 @@ enum EdgeLayoutCheck {
         let bounded = splitColumns.map {
             split.expandedEarFrame(from: $0.tabs[0].frame, edge: $0.edge, displayKey: $0.displayKey, width: 196)
         }
-        require(bounded.count == 2 && bounded.allSatisfy { splitRect.contains($0) && $0.width == 155 } &&
+        require(bounded.count == 2 && bounded.allSatisfy { splitRect.contains($0) && $0.width == 167 } &&
                 !bounded[0].intersects(bounded[1]), "narrow screens cap opposing expanded rows without overlapping hit windows")
         require(split.pageFrame(near: bounded[0], edge: splitColumns[0].edge, displayKey: "main",
                                 width: 280, height: 225, presentation: .horizontalDrawer, peek: true) == nil,
@@ -324,7 +387,7 @@ enum EdgeLayoutCheck {
         print("PASS whole-point left/right origins and exact rest widths within fractional Figma-safe bounds at 3 anchors")
 
         let shortFrame = CGRect(x: 0, y: 0, width: 700, height: 300)
-        let shortSafe = CGRect(x: 0, y: 0.2, width: 700, height: 242.2)
+        let shortSafe = CGRect(x: 0, y: 0.2, width: 700, height: 230.2)
         let fractionalShort = EdgeTabLayout.Topology(displays: [
             .init(key: "main", frame: shortFrame, visibleFrame: shortFrame, safeFrame: shortSafe),
         ])

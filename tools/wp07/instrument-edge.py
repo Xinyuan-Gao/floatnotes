@@ -92,6 +92,15 @@ extension EdgeTabs {
         return (slot.restFrame, slot.maximumWidth, window.frame)
     }
 
+    func wp11StepStack(at point: CGPoint, delta: TimeInterval) {
+        _ = applyRailMotion(at: point, delta: delta)
+    }
+
+    func wp11PaintedHit(at point: CGPoint) -> UUID? {
+        guard case .note(let tabID) = railUnderPointer(point)?.id else { return nil }
+        return tabID
+    }
+
     var wp11ControlWidths: [CGFloat] {
         railSlots.filter {
             if case .note = $0.id { return false }

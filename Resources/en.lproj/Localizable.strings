@@ -81,6 +81,7 @@
 "今天的摘录都整理完了" = "You’re done reviewing today’s excerpts";
 "今天还没有摘录。" = "No excerpts today.";
 "今日摘录速览" = "Today’s Excerpts at a Glance";
+"今日工作" = "Today’s Work";
 "今日笔记" = "Today’s Note";
 "今日笔记 · %@" = "Today’s Note · %@";
 "今日笔记（%lld 条）" = "Today’s Note (%lld entries)";
@@ -831,6 +832,8 @@
 "输入关键词开始搜索" = "Enter a search term";
 "输入要问的问题" = "Enter your question";
 "输入问题，⇧↵ 换行" = "Enter a question. Press ⇧↵ for a new line.";
+"选择边签外观…" = "Choose Edge Tab Appearance…";
+"边签外观（全局）" = "Edge Tab Appearance (Global)";
 "边签形态" = "Tab Shape";
 "边签形态（全局）" = "Tab Shape (Global)";
 "边签投放" = "Edge Tab Drop";

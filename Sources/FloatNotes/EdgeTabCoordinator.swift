@@ -4,7 +4,7 @@ import QuartzCore
 /// Owns the onscreen edge surfaces and one edge page. Display fallbacks are session-only.
 final class EdgeTabs: NSObject {
     static let shared = EdgeTabs()
-    static let earStyleDidChange = Notification.Name("FloatNotes.edgeEarStyleDidChange")
+    private let appearancePickers = NSHashTable<EdgeAppearancePicker>.weakObjects()
 
     typealias Target = EdgeTabInteraction.Target
     typealias Topology = EdgeTabLayout.Topology
@@ -41,7 +41,7 @@ final class EdgeTabs: NSObject {
 
     private struct Rank {
         let anchor: DisplayAnchor
-        let frame: CGRect
+        let column: Column
         let items: [EdgeTabItem]
         var drag: EdgeRankDrag
     }
@@ -56,7 +56,7 @@ final class EdgeTabs: NSObject {
     private var shownPeekInfo: String?
     var preferences: EdgeTabPreferences? { store?.preferences }
     private var earStyle: EdgeEarStyle { preferences?.earStyle ?? .tornPaper }
-    private var earPresentation: EdgeEarPresentation { preferences?.earPresentation ?? .verticalSpine }
+    private var earPresentation: EdgeEarPresentation { preferences?.earPresentation ?? .horizontalWave }
     private var usesCompactTabs: Bool { preferences?.compactTabs == true }
     var isStarted: Bool { store != nil }
     private(set) var interaction = EdgeTabInteraction()
@@ -71,6 +71,9 @@ final class EdgeTabs: NSObject {
     private var railGlobalPointer: Any?
     private var railLocalPointer: Any?
     private var observedWaveTarget: Target?
+    private var hitRailSlots: [RailMotion.Slot] = []
+    private var raisedRailID: EarID?
+    private var dropRailID: EarID?
     private var motionPresentation = EdgeEarPresentation.verticalSpine
     private var motionCompact = false
     private var byID: [UUID: EdgeTabItem] = [:]
@@ -103,7 +106,8 @@ final class EdgeTabs: NSObject {
     private var onLauncher: ((NSView) -> Void)?
     private var onIndependentLayout: (() -> Void)?
     private var observations: [(NotificationCenter, NSObjectProtocol)] = []
-    private var paperColors: [String: NSColor] = [:]
+    // An inner nil caches a neutral/missing paper. Each tab still resolves its own index color.
+    private var paperColors: [String: NSColor?] = [:]
 
     var isArranging: Bool { arranging }
     var isEmergencyHidden: Bool { emergency }
@@ -410,41 +414,48 @@ final class EdgeTabs: NSObject {
 
     private func color(for item: EdgeTabItem) -> NSColor {
         if case .custom(let value) = item.colorToken, let color = Self.color(hex: value) { return color }
-        if item.tabKind == .aiAction { return NSColor(srgbRed: 0.64, green: 0.57, blue: 0.75, alpha: 1) }
+        if item.tabKind == .aiAction {
+            return item.aiAction?.preset == .translate ? EdgeTabPalette.translation : EdgeTabPalette.action
+        }
         let background = NoteStore.shared.appearanceOverrides(for: item.identity)?.background
             ?? Settings.shared.noteAppearanceDefaults.background
-        if let cached = paperColors[background] { return cached }
-        let fallback = NSColor(srgbRed: 0.62, green: 0.73, blue: 0.58, alpha: 1)
-        let color: NSColor
-        if let thumbnail = BackgroundCatalog.thumbnail(for: background),
-           let data = thumbnail.tiffRepresentation, let pixels = NSBitmapImageRep(data: data),
-           pixels.pixelsWide > 0, pixels.pixelsHigh > 0 {
-            let grid = 13
-            var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, count: CGFloat = 0
-            for row in 0..<grid {
-                for column in 0..<grid {
-                    let x = (2 * column + 1) * pixels.pixelsWide / (2 * grid)
-                    let y = (2 * row + 1) * pixels.pixelsHigh / (2 * grid)
-                    guard let pixel = pixels.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
-                    red += pixel.redComponent; green += pixel.greenComponent; blue += pixel.blueComponent
-                    count += 1
-                }
+        let fallback = EdgeTabPalette.note(for: item.tabID)
+        guard background != "none" else { return fallback }
+        if let cached = paperColors[background] { return cached ?? fallback }
+        let sampled = sampledPaperColor(for: background)
+        paperColors.updateValue(sampled, forKey: background)
+        return sampled ?? fallback
+    }
+
+    private func sampledPaperColor(for background: String) -> NSColor? {
+        guard let thumbnail = BackgroundCatalog.thumbnail(for: background),
+              let data = thumbnail.tiffRepresentation, let pixels = NSBitmapImageRep(data: data),
+              pixels.pixelsWide > 0, pixels.pixelsHigh > 0 else { return nil }
+        let grid = 13
+        var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, count: CGFloat = 0
+        for row in 0..<grid {
+            for column in 0..<grid {
+                let x = (2 * column + 1) * pixels.pixelsWide / (2 * grid)
+                let y = (2 * row + 1) * pixels.pixelsHigh / (2 * grid)
+                guard let pixel = pixels.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                red += pixel.redComponent
+                green += pixel.greenComponent
+                blue += pixel.blueComponent
+                count += 1
             }
-            color = count > 0 ? NSColor(srgbRed: red / count, green: green / count, blue: blue / count, alpha: 1) : fallback
-        } else { color = fallback }
-        paperColors[background] = color
-        return color
+        }
+        guard count > 0 else { return nil }
+        return EdgeTabPalette.paperTint(red: red / count, green: green / count, blue: blue / count)
     }
 
     static func color(hex: String) -> NSColor? {
         let digits = hex.hasPrefix("#") ? String(hex.dropFirst()) : hex
         guard digits.count == 6, let value = UInt32(digits, radix: 16) else { return nil }
-        return NSColor(srgbRed: CGFloat(value >> 16) / 255, green: CGFloat((value >> 8) & 255) / 255,
-                       blue: CGFloat(value & 255) / 255, alpha: 1)
+        return EdgeTabPalette.sRGB(value)
     }
 
     static func hex(_ color: NSColor) -> String {
-        guard let value = color.usingColorSpace(.sRGB) else { return "#9EBA94" }
+        guard let value = color.usingColorSpace(.sRGB) else { return "#276F65" }
         return String(format: "#%02X%02X%02X", Int((value.redComponent * 255).rounded()),
                       Int((value.greenComponent * 255).rounded()), Int((value.blueComponent * 255).rounded()))
     }
@@ -478,6 +489,7 @@ final class EdgeTabs: NSObject {
         stopInteractionTimer()
         stopRailMotion(restore: false)
         railSlots.removeAll()
+        hitRailSlots.removeAll()
         updateRailPointerMonitoring()
         for ear in ears.values {
             MainActor.assumeIsolated {
@@ -511,6 +523,11 @@ final class EdgeTabs: NSObject {
             let retained = railSlots.contains(slot) ? railFrames[id] : nil
             let ear = surface(id, frame: retained ?? frame)
             ear.view.onRailHover = { [weak self] entered in self?.railHoverChanged(entered) }
+            ear.view.paintedEarAt = { [weak self] point in
+                guard let self, let slot = self.railUnderPointer(point) else { return nil }
+                return self.ears[slot.id]?.view
+            }
+            ear.view.onDropHover = { [weak self] entered in self?.railDropChanged(id, entered: entered) }
             return ear
         }
         for column in columns {
@@ -560,8 +577,8 @@ final class EdgeTabs: NSObject {
                 live.insert(id)
                 let ear = rail(id, frame, column, control: true)
                 ear.view.render("+\(column.overflow.count)", name: L10n.text("更多侧边笔记（\(column.overflow.count)）"),
-                                color: .controlAccentColor, vertical: false, emphasized: arranging,
-                                side: column.edge, style: style, seed: .init(471428),
+                                color: EdgeTabPalette.overflow, vertical: false, emphasized: arranging,
+                                side: column.edge, style: style, seed: .init(61),
                                 presentation: presentation, compact: compact)
                 ear.view.onPress = { [weak self, weak view = ear.view] in
                     guard let view else { return }
@@ -573,10 +590,8 @@ final class EdgeTabs: NSObject {
                 let id = EarID.launcher(column.displayKey, column.edge)
                 live.insert(id)
                 let ear = rail(id, frame, column, control: true)
-                ear.view.render("+", name: L10n.text("悬页全局菜单"), color: .controlAccentColor,
-                                vertical: false, emphasized: arranging,
-                                side: column.edge, style: style, seed: .init(865532),
-                                presentation: presentation, compact: compact)
+                ear.view.renderLauncher(side: column.edge, style: style, presentation: presentation,
+                                        compact: compact, emphasized: arranging)
                 ear.view.onPress = { [weak self, weak view = ear.view] in
                     guard let view else { return }
                     self?.onLauncher?(view)
@@ -601,6 +616,7 @@ final class EdgeTabs: NSObject {
         if railSlots != slots {
             railSlots = slots
             stopRailMotion(restore: true)
+            updateRailStack(raising: nil, force: true)
         }
         updateRailPointerMonitoring()
     }
@@ -674,13 +690,37 @@ final class EdgeTabs: NSObject {
         return ear
     }
 
+    @MainActor private func updateRailStack(raising raised: EarID?, force: Bool = false) {
+        let previous = raisedRailID
+        guard force || raised != previous else { return }
+        raisedRailID = raised
+        hitRailSlots = railSlots
+        if let index = hitRailSlots.firstIndex(where: { $0.id == raised }) {
+            let slot = hitRailSlots.remove(at: index)
+            hitRailSlots.insert(slot, at: 0)
+        }
+        for column in columns {
+            let stack = hitRailSlots.filter { $0.side == column.edge && $0.displayKey == column.displayKey }
+            guard stack.count > 1, force || stack.contains(where: { $0.id == previous || $0.id == raised }) else { continue }
+            EdgeEarSurface.orderStack(frontToBack: stack.compactMap { ears[$0.id]?.surface })
+        }
+    }
+
     @MainActor private func railUnderPointer(_ point: CGPoint) -> RailMotion.Slot? {
-        for slot in railSlots {
+        for slot in hitRailSlots {
             guard let ear = ears[slot.id], ear.surface.isVisible, ear.surface.frame.contains(point) else { continue }
             let local = ear.view.convert(ear.surface.convertPoint(fromScreen: point), from: nil)
             if ear.view.containsDropPoint(local) { return slot }
         }
         return nil
+    }
+
+    @MainActor private func railDropChanged(_ id: EarID, entered: Bool) {
+        if entered {
+            dropRailID = id
+            if canMoveRail { updateRailStack(raising: id) }
+        } else if dropRailID == id { dropRailID = nil }
+        requestRailFrame()
     }
 
     private var canMoveRail: Bool {
@@ -697,18 +737,18 @@ final class EdgeTabs: NSObject {
         }
         if railGlobalPointer == nil {
             railGlobalPointer = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
-                self?.wavePointerMoved()
+                self?.railPointerMoved()
             }
         }
         if railLocalPointer == nil {
             railLocalPointer = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
-                self?.wavePointerMoved()
+                self?.railPointerMoved()
                 return event
             }
         }
     }
 
-    private func wavePointerMoved() {
+    private func railPointerMoved() {
         requestRailFrame()
         updateWaveHover(at: NSEvent.mouseLocation)
     }
@@ -723,6 +763,11 @@ final class EdgeTabs: NSObject {
 
     private func railHoverChanged(_ entered: Bool) {
         if !showsEars || arranging { return }
+        if entered && canMoveRail {
+            MainActor.assumeIsolated {
+                if let hit = railUnderPointer(NSEvent.mouseLocation) { updateRailStack(raising: hit.id) }
+            }
+        }
         requestRailFrame()
         if entered || shownPeek != nil || tickTimer != nil { wakeInteraction() }
     }
@@ -763,11 +808,12 @@ final class EdgeTabs: NSObject {
         railMotion.reset()
         railFrames.removeAll(keepingCapacity: true)
         observedWaveTarget = nil
-        guard restore else { return }
+        dropRailID = nil
         MainActor.assumeIsolated {
+            updateRailStack(raising: nil)
             for slot in railSlots {
                 guard let ear = ears[slot.id] else { continue }
-                if ear.surface.frame != slot.restFrame { ear.surface.setFrame(slot.restFrame, display: true) }
+                if restore && ear.surface.frame != slot.restFrame { ear.surface.setFrame(slot.restFrame, display: true) }
                 ear.view.setPresentationMotion(0)
             }
         }
@@ -777,19 +823,24 @@ final class EdgeTabs: NSObject {
         MainActor.assumeIsolated {
             let hovered = railUnderPointer(point)
             let peeked = interaction.state.peekingTarget.map { EarID.note($0.tabID) }
-            let update = railMotion.step(presentation: earPresentation, slots: railSlots, pointer: point,
+            let presentation = earPresentation
+            let update = railMotion.step(presentation: presentation, slots: railSlots, pointer: point,
                                          pointerDisplayKey: hovered?.displayKey ?? topology?.display(at: point)?.key,
-                                         hovered: hovered?.id, peeked: peeked, compact: usesCompactTabs,
+                                         hovered: dropRailID ?? hovered?.id, peeked: peeked, compact: usesCompactTabs,
                                          reduceMotion: reduceMotion, delta: delta,
                                          time: ProcessInfo.processInfo.systemUptime)
+            updateRailStack(raising: update.raised)
             var peekMoved = false
-            for (id, sample) in update.samples {
-                guard let ear = ears[id] else { continue }
-                if (railFrames[id] ?? ear.surface.frame) != sample.frame {
-                    ear.surface.setFrame(sample.frame, display: true)
-                    if id == peeked { peekMoved = true }
+            for slot in railSlots {
+                guard let sample = update.samples[slot.id], let ear = ears[slot.id] else { continue }
+                var frame = slot.restFrame
+                frame.size.width = sample.frame.width.rounded()
+                if slot.side == .right { frame.origin.x = slot.restFrame.maxX - frame.width }
+                if ear.surface.frame != frame {
+                    ear.surface.setFrame(frame, display: true)
+                    if slot.id == peeked { peekMoved = true }
                 }
-                railFrames[id] = sample.frame
+                railFrames[slot.id] = ear.surface.frame
                 ear.view.setPresentationMotion(sample.fraction, breath: sample.breath ?? 0)
             }
             if peekMoved, let target = shownPeek { showPeek(target, positionOnly: true) }
@@ -999,15 +1050,16 @@ final class EdgeTabs: NSObject {
             }
         }
         // Explicit invocation remains available when all ears for this display have to yield.
-        guard let item = byID[target.tabID], let display = topology?.displays.first(where: { $0.key == target.displayKey }) else {
+        guard let item = byID[target.tabID], let topology,
+              let display = topology.displays.first(where: { $0.key == target.displayKey }) else {
             return nil
         }
         let safe = display.safeFrame
         let width = EdgeTabLayout.earWidth(for: earPresentation, minimal: usesCompactTabs)
         let height = earPresentation.isHorizontal && !usesCompactTabs ? earPresentation.height : 48
-        let inset = EdgeTabLayout.edgeClearance
-        let x = item.preferredEdge == .left ? safe.minX + inset : safe.maxX - inset - width
-        return (CGRect(x: x, y: safe.midY - height / 2, width: width, height: height), item.preferredEdge)
+        let row = (safe.midY - height / 2)...(safe.midY + height / 2)
+        let x = topology.railX(on: display, edge: item.preferredEdge, width: width, row: row)
+        return (CGRect(x: x, y: row.lowerBound, width: width, height: height), item.preferredEdge)
     }
 
     @MainActor private func showPeek(_ target: Target, positionOnly: Bool = false) {
@@ -1339,7 +1391,7 @@ final class EdgeTabs: NSObject {
         let anchor = store.anchor(libraryID: libraryID, displayKey: key)
             ?? DisplayAnchor(libraryID: libraryID, displayKey: key, preferredEdge: edge)
         let ranking = Array(byID.values)
-        rank = Rank(anchor: anchor, frame: column.frame, items: ranking,
+        rank = Rank(anchor: anchor, column: column, items: ranking,
                     drag: EdgeRankDrag(displayKey: key, operation: tabID.map { .item($0) } ?? .column(edge.gestureSide), origin: point))
         ownerSawRelease = false
         wakeInteraction()
@@ -1354,15 +1406,13 @@ final class EdgeTabs: NSObject {
         switch intent.operation {
         case .column(let edge):
             var next = current.anchor
-            next.normalizedY = topology?.normalizedY(at: current.frame.maxY + intent.verticalDelta,
+            next.normalizedY = topology?.normalizedY(at: current.column.frame.maxY + intent.verticalDelta,
                                                     displayKey: intent.displayKey) ?? current.anchor.normalizedY
             next.preferredEdge = edge == .left ? .left : .right
             rankAnchor = next
         case .item(let id):
-            guard let target = current.items.first(where: { $0.tabID == id }),
-                  target.displayKey == intent.displayKey else { return }
-            let row = (usesCompactTabs ? 44 : (earPresentation.isHorizontal ? earPresentation.height : 56))
-                + EdgeTabLayout.tabSpacing
+            guard let placement = current.column.tabs.first(where: { $0.item.tabID == id }) else { return }
+            let row = placement.frame.height + EdgeTabLayout.rowSpacing(minimal: usesCompactTabs, presentation: earPresentation)
             let changes = appContext.moved(id, by: Int((-intent.verticalDelta / row).rounded()), among: current.items)
             let affected = Dictionary(uniqueKeysWithValues: changes.map { ($0.tabID, $0) })
             rankOrder = current.items.map { affected[$0.tabID] ?? $0 }
@@ -1420,16 +1470,31 @@ final class EdgeTabs: NSObject {
         savePreferences(value)
     }
 
-    @discardableResult
-    func setEarStyle(_ style: EdgeEarStyle) -> Bool {
+    @MainActor func makeAppearancePicker() -> EdgeAppearancePicker {
+        let picker = EdgeAppearancePicker(presentation: earPresentation, style: earStyle) { [weak self] presentation, style in
+            self?.setEarAppearance(presentation: presentation, style: style) ?? false
+        }
+        appearancePickers.add(picker)
+        return picker
+    }
+
+    @MainActor @discardableResult
+    func setEarAppearance(presentation: EdgeEarPresentation, style: EdgeEarStyle) -> Bool {
         guard MeetingPrivacyShield.allowsSensitivePresentation, move == nil, rank == nil, owner == nil,
               !nativeResize, !NoteWindowManager.shared.isTrackingWindowGeometry,
               let store, var value = preferences else { return false }
+        let changesPresentation = value.earPresentation != presentation
+        guard !changesPresentation || (!transitioningLibrary && !arranging) else { return false }
+        value.earPresentation = presentation
         value.earStyle = style
         do {
             if try store.setPreferences(value) {
+                if changesPresentation { stopRailMotion(restore: true) }
                 layout(preserveLockedFrame: true)
-                NotificationCenter.default.post(name: Self.earStyleDidChange, object: nil)
+                if changesPresentation { resetEntry() }
+                for picker in appearancePickers.allObjects {
+                    picker.setSelection(presentation: presentation, style: style)
+                }
             }
             return true
         } catch {
@@ -1438,23 +1503,14 @@ final class EdgeTabs: NSObject {
         }
     }
 
-    @discardableResult
+    @MainActor @discardableResult
+    func setEarStyle(_ style: EdgeEarStyle) -> Bool {
+        setEarAppearance(presentation: earPresentation, style: style)
+    }
+
+    @MainActor @discardableResult
     func setEarPresentation(_ presentation: EdgeEarPresentation) -> Bool {
-        guard MeetingPrivacyShield.allowsSensitivePresentation, !transitioningLibrary, !arranging,
-              move == nil, rank == nil, owner == nil, !nativeResize,
-              !NoteWindowManager.shared.isTrackingWindowGeometry, let store, var value = preferences else { return false }
-        value.earPresentation = presentation
-        do {
-            if try store.setPreferences(value) {
-                stopRailMotion(restore: true)
-                layout(preserveLockedFrame: true)
-                resetEntry()
-            }
-            return true
-        } catch {
-            showStoreError(error)
-            return false
-        }
+        setEarAppearance(presentation: presentation, style: earStyle)
     }
 
     func setBallMode(_ mode: EdgeFloatingBallMode) {

@@ -80,7 +80,7 @@ enum EdgeEarPresentation: String, Codable, CaseIterable, Sendable {
         case .horizontalWave: (18, 196, 38, 0.110)
         case .horizontalDrawer: (128, 196, 34, 0.240)
         case .horizontalGlass: (120, 188, 32, 0.360)
-        case .verticalSpine: (30, 36, 0, 0.170)
+        case .verticalSpine: (30, 42, 0, 0.170)
         }
     }
 
@@ -94,8 +94,8 @@ enum EdgeEarPresentation: String, Codable, CaseIterable, Sendable {
 
     func widths(isControl: Bool) -> (rest: CGFloat, pull: CGFloat) {
         guard isHorizontal && isControl else { return (restWidth, pullWidth) }
-        // The short overflow and launcher captions need less room than a note.
-        return (min(restWidth, 64), 84)
+        // Only the narrow wave tab needs to extend to show a control title.
+        return (restWidth, max(restWidth, 84))
     }
 }
 
@@ -196,12 +196,12 @@ struct EdgeTabPreferences: Codable, Equatable, Sendable {
     var compactTabs = false
     var pausedBundleIDs: Set<String> = []
     var earStyle: EdgeEarStyle = .tornPaper
-    var earPresentation: EdgeEarPresentation = .verticalSpine
+    var earPresentation: EdgeEarPresentation = .horizontalWave
 
     init(ballMode: EdgeFloatingBallMode = .dockedTail, lastVisibleBallMode: EdgeFloatingBallMode = .dockedTail,
          triggerMode: EdgeTabTriggerMode = .hoverAndClick, compactTabs: Bool = false,
          pausedBundleIDs: Set<String> = [], earStyle: EdgeEarStyle = .tornPaper,
-         earPresentation: EdgeEarPresentation = .verticalSpine) {
+         earPresentation: EdgeEarPresentation = .horizontalWave) {
         self.ballMode = ballMode
         self.lastVisibleBallMode = lastVisibleBallMode
         self.triggerMode = triggerMode

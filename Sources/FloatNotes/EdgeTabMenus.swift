@@ -56,8 +56,7 @@ extension EdgeTabs {
         menu.addItem(command(L10n.text("取消侧边索引标签")) { self.removeConfiguredTab(identity) })
         menu.addItem(.separator())
         menu.addItem(newAIActionMenuItem())
-        menu.addItem(earStyleMenu())
-        menu.addItem(earPresentationMenu())
+        menu.addItem(appearancePickerMenuItem())
         menu.addItem(command(isArranging ? L10n.text("结束调整标签位置") : L10n.text("调整标签位置")) { self.setArranging(!self.isArranging) })
         withMenuTracking { NSMenu.popUpContextMenu(menu, with: event, for: anchor) }
     }
@@ -94,8 +93,7 @@ extension EdgeTabs {
         })
         menu.addItem(.separator())
         menu.addItem(newAIActionMenuItem())
-        menu.addItem(earStyleMenu())
-        menu.addItem(earPresentationMenu())
+        menu.addItem(appearancePickerMenuItem())
         withMenuTracking { NSMenu.popUpContextMenu(menu, with: event, for: anchor) }
     }
 
@@ -145,8 +143,7 @@ extension EdgeTabs {
         }
         launcher.submenu = modes
         menu.addItem(launcher)
-        menu.addItem(earStyleMenu())
-        menu.addItem(earPresentationMenu())
+        menu.addItem(appearancePickerMenuItem())
         MainActor.assumeIsolated {
             if let hidden = applicationHiddenTabsMenu() { menu.addItem(hidden) }
         }
@@ -265,30 +262,10 @@ extension EdgeTabs {
         return item
     }
 
-    private func earStyleMenu() -> NSMenuItem {
-        let item = NSMenuItem(title: L10n.text("标签材质"), action: nil, keyEquivalent: "")
-        let choices = NSMenu()
-        choices.autoenablesItems = false
-        for style in EdgeEarStyle.allCases {
-            let option = command(style.localizedTitle) { self.setEarStyle(style) }
-            option.state = preferences?.earStyle == style ? .on : .off
-            choices.addItem(option)
+    private func appearancePickerMenuItem() -> NSMenuItem {
+        command(L10n.text("选择边签外观…")) {
+            MainActor.assumeIsolated { SettingsWindowController.shared.showEdgeAppearance() }
         }
-        item.submenu = choices
-        return item
-    }
-
-    func earPresentationMenu() -> NSMenuItem {
-        let item = NSMenuItem(title: L10n.text("边签形态"), action: nil, keyEquivalent: "")
-        let choices = NSMenu()
-        choices.autoenablesItems = false
-        for presentation in EdgeEarPresentation.allCases {
-            let option = command(presentation.localizedTitle) { self.setEarPresentation(presentation) }
-            option.state = (preferences?.earPresentation ?? .verticalSpine) == presentation ? .on : .off
-            choices.addItem(option)
-        }
-        item.submenu = choices
-        return item
     }
 
     func configure(_ identity: NoteAppearanceIdentity, anchor: NSView) {
@@ -319,26 +296,10 @@ extension EdgeTabs {
         color.placeholderString = "#RRGGBB"
         color.toolTip = L10n.text("选择自定义颜色后使用此色值")
         let scope = MainActor.assumeIsolated { Self.scopeFields(for: original, currentApp: activeContextBundleID) }
-        let presentations = EdgeEarPresentation.allCases
-        let initialPresentation = preferences?.earPresentation ?? .verticalSpine
-        let presentationPicker = NSPopUpButton()
-        presentationPicker.addItems(withTitles: presentations.map(\.localizedTitle))
-        presentationPicker.selectItem(at: presentations.firstIndex(of: initialPresentation) ?? 0)
-        presentationPicker.setAccessibilityLabel(L10n.text("边签形态"))
-        let changePresentation = MenuCommand { [weak self, weak presentationPicker] in
-            guard let self, let presentationPicker,
-                  presentations.indices.contains(presentationPicker.indexOfSelectedItem) else { return }
-            if !self.setEarPresentation(presentations[presentationPicker.indexOfSelectedItem]) {
-                let current = self.preferences?.earPresentation ?? .verticalSpine
-                presentationPicker.selectItem(at: presentations.firstIndex(of: current) ?? 0)
-            }
-        }
-        presentationPicker.target = changePresentation
-        presentationPicker.action = #selector(MenuCommand.invoke)
-        presentationPicker.item(at: 0)?.representedObject = changePresentation
+        let appearancePicker = MainActor.assumeIsolated { makeAppearancePicker() }
         let view = NSStackView(views: [Self.row(L10n.text("简称"), [editor]), Self.row(L10n.text("边缘"), [sides]),
                                        Self.row(L10n.text("颜色"), [source, color]), scope.view,
-                                       Self.row(L10n.text("边签形态（全局）"), [presentationPicker])])
+                                       NSTextField(labelWithString: L10n.text("边签外观（全局）")), appearancePicker])
         view.orientation = .vertical
         view.alignment = .leading
         view.spacing = 9

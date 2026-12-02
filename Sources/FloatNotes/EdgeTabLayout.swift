@@ -2,7 +2,14 @@ import AppKit
 import CoreGraphics
 
 enum EdgeTabLayout {
-    static let tabSpacing: CGFloat = 6
+    private static let clearance: CGFloat = 6
+    static func stackOverlap(for presentation: EdgeEarPresentation) -> CGFloat {
+        presentation.isHorizontal ? 6 : 8
+    }
+
+    static func rowSpacing(minimal: Bool, presentation: EdgeEarPresentation) -> CGFloat {
+        minimal ? clearance : -stackOverlap(for: presentation)
+    }
     static let hotCornerClearance: CGFloat = 80
     static let edgeClearance: CGFloat = 12
     static let visibleTabLimit = 6
@@ -82,10 +89,13 @@ enum EdgeTabLayout {
         var main: Display? { displays.first(where: \.isMain) ?? displays.first }
         private let stageManagerEnabled: Bool
         private let frontmostBundleID: String?
+        private let autoHiddenDockEdge: EdgeTabSide?
 
-        init(displays: [Display], stageManagerEnabled: Bool = false, frontmostBundleID: String? = nil) {
+        init(displays: [Display], stageManagerEnabled: Bool = false, frontmostBundleID: String? = nil,
+             autoHiddenDockEdge: EdgeTabSide? = nil) {
             self.stageManagerEnabled = stageManagerEnabled
             self.frontmostBundleID = frontmostBundleID?.lowercased()
+            self.autoHiddenDockEdge = autoHiddenDockEdge
             let sorted = displays.enumerated().sorted { lhs, rhs in
                 let l = Self.representativeRank(lhs.element)
                 let r = Self.representativeRank(rhs.element)
@@ -140,7 +150,7 @@ enum EdgeTabLayout {
                 tabs.reduce(0) { $0 + EdgeTabLayout.tabHeight($1, minimal: minimal, presentation: presentation) }
                     + CGFloat((overflow.isEmpty ? 0 : 1) + (tail ? 1 : 0))
                     * EdgeTabLayout.controlHeight(minimal: minimal, presentation: presentation)
-                    + CGFloat(max(0, rows - 1)) * tabSpacing
+                    + CGFloat(max(0, rows - 1)) * rowSpacing(minimal: minimal, presentation: presentation)
             }
         }
 
@@ -149,6 +159,7 @@ enum EdgeTabLayout {
             let preferred = anchor?.preferredEdge ?? .right
             let edges = [preferred, Self.opposite(preferred)]
             let width = earWidth(for: presentation, minimal: minimal)
+            let spacing = rowSpacing(minimal: minimal, presentation: presentation)
             let controlWidth = earWidth(for: presentation, minimal: minimal, isControl: true)
             let controlHeight = controlHeight(minimal: minimal, presentation: presentation)
             let bands = edges.reduce(into: [EdgeTabSide: ClosedRange<CGFloat>]()) { result, edge in
@@ -223,9 +234,9 @@ enum EdgeTabLayout {
                 guard minimumTop <= maximumTop else { return nil }
                 var y = clamped(preferredTop.rounded(), lower: minimumTop, upper: maximumTop)
                 func takeRow(width: CGFloat, height: CGFloat) -> CGRect {
-                    let x = railX(on: display, edge: edge, width: width)
+                    let x = railX(on: display, edge: edge, width: width, row: (y - height)...y)
                     let frame = CGRect(x: x, y: y - height, width: width, height: height)
-                    y -= height + tabSpacing
+                    y -= height + spacing
                     return frame
                 }
                 let tabs = rail.tabs.map {
@@ -240,8 +251,10 @@ enum EdgeTabLayout {
 
         private func railBand(on display: Display, edge: EdgeTabSide, width: CGFloat) -> ClosedRange<CGFloat>? {
             let safe = display.safeFrame
-            guard !safe.isEmpty, safe.width >= (edgeClearance + width) * 2 + tabSpacing,
-                  !stageManagerEnabled || edge == .right else { return nil }
+            guard !safe.isEmpty, !stageManagerEnabled || edge == .right else { return nil }
+            let x = railX(on: display, edge: edge, width: width, row: safe.minY...safe.maxY)
+            let fitsWidth = edge == .left ? x + width <= safe.midX - clearance / 2 : x >= safe.midX + clearance / 2
+            guard fitsWidth else { return nil }
             var lower = safe.minY + hotCornerClearance
             var upper = safe.maxY - hotCornerClearance
             switch frontmostBundleID {
@@ -262,9 +275,16 @@ enum EdgeTabLayout {
             return lower <= upper ? lower...upper : nil
         }
 
-        private func railX(on display: Display, edge: EdgeTabSide, width: CGFloat) -> CGFloat {
-            edge == .left ? ceil(display.safeFrame.minX + edgeClearance)
-                : floor(display.safeFrame.maxX - edgeClearance) - width
+        func railX(on display: Display, edge: EdgeTabSide, width: CGFloat, row: ClosedRange<CGFloat>) -> CGFloat {
+            let left = edge == .left
+            let physical = left ? display.frame.minX : display.frame.maxX
+            let safe = left ? display.safeFrame.minX : display.safeFrame.maxX
+            let sharesEdge = displays.contains { other in
+                other.key != display.key && (left ? other.frame.maxX : other.frame.minX) == physical &&
+                    other.frame.minY < row.upperBound && other.frame.maxY > row.lowerBound
+            }
+            let inset = safe != physical || sharesEdge || autoHiddenDockEdge == edge ? edgeClearance : 0
+            return left ? ceil(safe + inset) : floor(safe - inset) - width
         }
 
         /// Move the inner edge only. Reserve a central gap even when the two rails
@@ -273,9 +293,8 @@ enum EdgeTabLayout {
             guard width.isFinite, let display = displays.first(where: { $0.key == displayKey }),
                   display.safeFrame.contains(rest) else { return rest }
             let safe = display.safeFrame
-            let usableWidth = (safe.width - 2 * edgeClearance - tabSpacing) / 2
-            let reachesInward = edge == .left ? safe.maxX - edgeClearance - rest.minX : rest.maxX - safe.minX - edgeClearance
-            let maximum = max(rest.width, min(usableWidth, reachesInward))
+            let toMiddle = edge == .left ? safe.midX - rest.minX : rest.maxX - safe.midX
+            let maximum = max(rest.width, toMiddle - clearance / 2)
             let actual = clamped(width, lower: rest.width, upper: maximum)
             let x = edge == .left ? rest.minX : rest.maxX - actual
             return CGRect(x: x, y: rest.minY, width: actual, height: rest.height)
@@ -290,10 +309,13 @@ enum EdgeTabLayout {
             }
             let safe = display.safeFrame
             let gap = peek ? 10 : pageGap
-            let reserved = edgeClearance + earWidth(for: presentation, minimal: minimal) + gap
-            let outer = safe.insetBy(dx: reserved, dy: edgeClearance)
-            let left = edge == .left ? max(outer.minX, reference.maxX + gap) : outer.minX
-            let right = edge == .right ? min(outer.maxX, reference.minX - gap) : outer.maxX
+            let restWidth = earWidth(for: presentation, minimal: minimal)
+            let band = safe.minY...safe.maxY
+            let outer = safe.insetBy(dx: 0, dy: edgeClearance)
+            let left = edge == .left ? max(safe.minX, reference.maxX) + gap
+                : railX(on: display, edge: .left, width: restWidth, row: band) + restWidth + gap
+            let right = edge == .right ? min(safe.maxX, reference.minX) - gap
+                : railX(on: display, edge: .right, width: restWidth, row: band) - gap
             let contentWidth = min(width, right - left)
             let contentHeight = min(height, outer.height)
             guard contentWidth >= 280, contentHeight >= 180 else { return nil }
@@ -318,14 +340,14 @@ enum EdgeTabLayout {
             let rightDistance = min(abs(pointer.x - display.frame.maxX), abs(frame.maxX - safe.maxX))
             let edge: EdgeTabSide = leftDistance <= rightDistance ? .left : .right
             let width = earWidth(for: presentation, minimal: minimal)
-            let controlHeight = controlHeight(minimal: minimal, presentation: presentation)
+            let previewHeight = !minimal && presentation.isHorizontal ? presentation.height : EdgeTabLayout.controlHeight
             guard min(leftDistance, rightDistance) <= attachmentDistance,
                   let band = railBand(on: display, edge: edge, width: width),
-                  band.upperBound - band.lowerBound >= controlHeight,
+                  band.upperBound - band.lowerBound >= previewHeight,
                   band.contains(pointer.y) else { return nil }
-            let y = clamped(pointer.y - controlHeight / 2, lower: band.lowerBound, upper: band.upperBound - controlHeight)
-            let rect = CGRect(x: railX(on: display, edge: edge, width: width), y: y,
-                              width: width, height: controlHeight)
+            let y = clamped(pointer.y - previewHeight / 2, lower: band.lowerBound, upper: band.upperBound - previewHeight)
+            let rect = CGRect(x: railX(on: display, edge: edge, width: width, row: y...(y + previewHeight)), y: y,
+                              width: width, height: previewHeight)
             guard let normalizedY = normalizedY(at: rect.maxY, displayKey: display.key) else { return nil }
             return Attachment(displayKey: display.key, edge: edge, previewFrame: rect,
                               normalizedY: normalizedY, persistable: display.persistable)
@@ -340,7 +362,7 @@ enum EdgeTabLayout {
             let upper = safe.maxY - ball.height
             let y = clamped(ball.minY, lower: lower, upper: upper)
             let blocks = columns.filter { $0.displayKey == display.key }.compactMap { column -> CGRect? in
-                let padded = column.frame.insetBy(dx: -tabSpacing, dy: -tabSpacing)
+                let padded = column.frame.insetBy(dx: -clearance, dy: -clearance)
                 return padded.maxX > x && padded.minX < x + ball.width ? padded : nil
             }
             let candidates = [y, lower, upper] + blocks.flatMap { [$0.minY - ball.height, $0.maxY] }
@@ -380,7 +402,7 @@ enum EdgeTabLayout {
                                persistable: key != nil, mirrorGroup: root.map { displayUUID($0) ?? "session-display-\($0)" })
             }
             return Topology(displays: screens, stageManagerEnabled: stageManagerEnabled ?? currentStageManagerState(),
-                            frontmostBundleID: frontmostBundleID)
+                            frontmostBundleID: frontmostBundleID, autoHiddenDockEdge: currentAutoHiddenDockEdge())
         }
 
         private static func displayUUID(_ id: CGDirectDisplayID) -> String? {
@@ -390,21 +412,31 @@ enum EdgeTabLayout {
 
         private static func currentStageManagerState() -> Bool {
             // There is no AppKit mode flag. Read the system desktop preference as an advisory hint.
-            // Even without it the common 12 pt inset preserves the left-edge reveal corridor.
             (CFPreferencesCopyAppValue("GloballyEnabled" as CFString, "com.apple.WindowManager" as CFString)
                 as? NSNumber)?.boolValue ?? false
+        }
+
+        private static func currentAutoHiddenDockEdge() -> EdgeTabSide? {
+            let domain = "com.apple.dock" as CFString
+            guard (CFPreferencesCopyAppValue("autohide" as CFString, domain) as? NSNumber)?.boolValue == true,
+                  let side = CFPreferencesCopyAppValue("orientation" as CFString, domain) as? String else { return nil }
+            return EdgeTabSide(rawValue: side)
         }
     }
 
     private static func tabHeight(_ item: EdgeTabItem, minimal: Bool, presentation: EdgeEarPresentation) -> CGFloat {
         if minimal { return controlHeight }
         if presentation.isHorizontal { return presentation.height }
-        let letters = max(0, min(4, item.label.count) - 2)
-        return 48 + CGFloat(letters) * 8
+        return spineHeight(for: item.label)
+    }
+
+    static func spineHeight(for label: String) -> CGFloat {
+        let letters = label.filter { !$0.isWhitespace }.count
+        return min(148, 58 + CGFloat(letters) * 10)
     }
 
     private static func controlHeight(minimal: Bool, presentation: EdgeEarPresentation) -> CGFloat {
-        minimal || !presentation.isHorizontal ? controlHeight : presentation.height
+        minimal || !presentation.isHorizontal ? controlHeight : max(28, presentation.height - 6)
     }
 
     private static func clamped(_ value: CGFloat, lower: CGFloat, upper: CGFloat) -> CGFloat {

@@ -23,6 +23,7 @@ enum WP11PresentationStage {
         let far = CGPoint(x: display.visibleFrame.midX, y: display.visibleFrame.midY)
         try await move(to: far)
         edges.wp11UseReduceMotion(false)
+        try testAppearancePicker(edges)
         try require(edges.setEarStyle(.ribbonBookmark), "select an independent material preference")
         edges.setBallMode(.dockedTail)
         let note = try seedNote(title: noteTitle, caption: "工作", order: 0, point: far)
@@ -59,8 +60,8 @@ enum WP11PresentationStage {
                         edges.wp09NonTargetRegistrations == 0 && edges.wp11RailSlotCount == 8,
                         "six direct rails, overflow and launcher remain independent quiet windows")
             try require(edges.wp11ControlWidths.count == 2 &&
-                        (!presentation.isHorizontal || edges.wp11ControlWidths.allSatisfy { $0 <= 84 }),
-                        "two control windows respect the horizontal 84 pt cap")
+                        edges.wp11ControlWidths.allSatisfy { $0 == presentation.widths(isControl: true).rest },
+                        "launch and overflow controls use the resting width of the selected presentation")
             // Probe beyond the compositor shadow but inside the area a
             // incorrectly parked 196 pt window would occupy in form A.
             let outside = CGPoint(x: anchor.actual.minX - 56, y: anchor.actual.midY)
@@ -69,6 +70,7 @@ enum WP11PresentationStage {
                     NSWindow.windowNumber(at: outside, belowWindowWithWindowNumber: 0) != window.windowNumber
                 }
             }
+            try await testBookmarkStack(note, neighbor, presentation: presentation)
             try await testDrop(ear: ear, ai: ai, presentation: presentation)
         }
         try require(NSWorkspace.shared.frontmostApplication?.processIdentifier == pid && NSApp.keyWindow?.windowNumber == key,
@@ -96,9 +98,9 @@ enum WP11PresentationStage {
             edges.wp11RailIsAnimating && (edges.wp11Frames(for: note)?.actual.width ?? 0) > current.rest.width + 5
         }
         try await move(to: hover)
-        try await wait("A CADisplayLink starts and both actual panels expand") {
+        try await wait("A tracks the active paper and leaves the next window at rest") {
             edges.wp11RailIsAnimating && (edges.wp11Frames(for: note)?.actual.width ?? 0) > current.rest.width + 12 &&
-                (edges.wp11Frames(for: neighbor)?.actual.width ?? 0) > next.rest.width + 0.2
+                edges.wp11Frames(for: neighbor)?.actual == next.rest
         }
         do {
             try await wait("real Peek stays inward of the moving note ear") {
@@ -125,6 +127,70 @@ enum WP11PresentationStage {
         try await testContext(note: note, launchPoint: far)
         try await testPrivacy(note: note)
         print("WP11 native PASS · 4 native shapes · 4 note drop writebacks · A display link and Peek · quiet compact and reduced motion · WP08 context · WP10 progress · synchronous privacy stop")
+    }
+
+    static func testAppearancePicker(_ edges: EdgeTabs) throws {
+        let picker = edges.makeAppearancePicker()
+        let otherPicker = edges.makeAppearancePicker()
+        guard let choices = picker.accessibilityChildren() as? [NSButton],
+              let mirrors = otherPicker.accessibilityChildren() as? [NSButton],
+              choices.count == 16, mirrors.count == 16 else { throw Failure(message: "16 accessible appearance choices") }
+        for (row, presentation) in EdgeEarPresentation.allCases.enumerated() {
+            for (column, style) in EdgeEarStyle.allCases.enumerated() {
+                let index = row * 4 + column
+                let previous = edges.preferences
+                let changed = previous?.earStyle != style || previous?.earPresentation != presentation
+                let writes = WP07EdgeCounters.shared.read().edgeWrites
+                try require(choices[index].accessibilityPerformPress(), "apply appearance from its real picker")
+                let saved = EdgeTabStore(legacyBallVisible: false).preferences
+                try require(saved.earStyle == style && saved.earPresentation == presentation &&
+                            WP07EdgeCounters.shared.read().edgeWrites == writes + (changed ? 1 : 0),
+                            "the selected pair persists together in a single write")
+                let selected = mirrors.indices.filter { (mirrors[$0].accessibilityValue() as? NSNumber)?.boolValue == true }
+                try require(selected == [index], "open pickers agree about the current pair")
+            }
+        }
+    }
+
+    static func testBookmarkStack(_ upper: EdgeTabItem, _ lower: EdgeTabItem, presentation: EdgeEarPresentation) async throws {
+        let edges = EdgeTabs.shared
+        let upperFrame = try known(edges.wp11Frames(for: upper)?.rest, "upper bookmark")
+        let lowerFrame = try known(edges.wp11Frames(for: lower)?.rest, "lower bookmark")
+        let overlap = upperFrame.intersection(lowerFrame)
+        try require(!overlap.isNull && overlap.height == EdgeTabLayout.stackOverlap(for: presentation),
+                    "the two real windows overlap at their paper margins")
+        let shared = CGPoint(x: overlap.midX, y: overlap.midY)
+        let inside = CGPoint(x: lowerFrame.midX, y: lowerFrame.midY)
+        let far = CGPoint(x: lowerFrame.midX + (lower.preferredEdge == .left ? 400 : -400), y: lowerFrame.midY)
+        let upperWindow = try known(edges.wp09Ear(upper)?.window?.windowNumber, "upper window number")
+        let lowerWindow = try known(edges.wp09Ear(lower)?.window?.windowNumber, "lower window number")
+        func waitForWindow(_ window: Int, label: String) async throws {
+            CATransaction.flush()
+            try await wait(label) {
+                NSWindow.windowNumber(at: shared, belowWindowWithWindowNumber: 0) == window
+            }
+        }
+        let writes = WP07EdgeCounters.shared.read()
+        edges.wp11StepStack(at: far, delta: 4)
+        try require(edges.wp11PaintedHit(at: shared) == upper.tabID, "resting overlap belongs to the upper paper")
+        try await waitForWindow(upperWindow, label: "WindowServer puts the upper bookmark in front at rest")
+        edges.wp11StepStack(at: inside, delta: 4)
+        let opened = try known(edges.wp11Frames(for: lower)?.actual, "expanded lower bookmark")
+        let targetWidth = try known(edges.wp11Frames(for: lower)?.cap, "screen-limited bookmark width")
+        let edgeFixed = lower.preferredEdge == .left ? opened.minX == lowerFrame.minX : opened.maxX == lowerFrame.maxX
+        try require(opened.width == targetWidth && edgeFixed && opened.minY == lowerFrame.minY &&
+                    opened.height == lowerFrame.height && edges.wp11Frames(for: upper)?.actual == upperFrame,
+                    "only the hovered bookmark grows inwards from the fixed edge")
+        edges.wp11StepStack(at: shared, delta: 0)
+        try require(edges.wp11PaintedHit(at: shared) == lower.tabID,
+                    "the raised bookmark keeps the shared strip for clicks and drops")
+        try await waitForWindow(lowerWindow, label: "WindowServer puts the hovered bookmark in front")
+        edges.wp11StepStack(at: far, delta: 4)
+        try require(edges.wp11Frames(for: lower)?.actual == lowerFrame &&
+                    edges.wp11PaintedHit(at: shared) == upper.tabID &&
+                    WP07EdgeCounters.shared.read() == writes,
+                    "leaving restores paper order and geometry without storage writes")
+        try await waitForWindow(upperWindow, label: "WindowServer restores the resting order")
     }
 
     private static func testDrop(ear: EdgeEarView, ai: EdgeEarView, presentation: EdgeEarPresentation) async throws {

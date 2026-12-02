@@ -233,7 +233,7 @@ enum WP07EdgeStage {
         try await wait("vertical spine hover expansion settles") { !edges.wp11RailIsAnimating }
         let spineFrame = edges.wp07Probe(identity).tabFrame
         try require(spineFrame?.width == EdgeEarPresentation.verticalSpine.pullWidth,
-                    "default spine uses the new 30 pt rail and 6 pt expansion")
+                    "default spine stays between its resting and expanded widths")
         let styleBefore = WP07EdgeCounters.shared.read()
         try require(edges.setEarStyle(.ribbonBookmark), "style change accepted with a live peek")
         let ribbon = edges.wp07Probe(identity)

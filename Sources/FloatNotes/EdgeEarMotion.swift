@@ -21,11 +21,13 @@ struct EdgeEarMotion<ID: Hashable> {
 
     struct Update {
         let samples: [ID: Sample]
+        let raised: ID?
         let needsFrames: Bool
     }
 
     private var presentation: EdgeEarPresentation?
-    private var widths: [ID: CGFloat] = [:]
+    // Distance from the resting outer edge to the moving inner edge.
+    private var reaches: [ID: CGFloat] = [:]
     private var breathingID: ID?
     private var breathStart: TimeInterval = 0
 
@@ -40,9 +42,10 @@ struct EdgeEarMotion<ID: Hashable> {
         let availableIDs = Set(slots.map(\.id))
         let visiblePeek = peeked.flatMap { availableIDs.contains($0) ? $0 : nil }
         let visibleHover = hovered.flatMap { availableIDs.contains($0) ? $0 : nil }
-        let active = visiblePeek ?? visibleHover
-        let influence = wave ? waveInfluence(slots: slots, point: pointer, display: pointerDisplayKey,
-                                            hovered: visibleHover, radius: presentation.waveRadius) : [:]
+        let direct = visibleHover ?? visiblePeek
+        let near = wave && direct == nil ? nearestWaveEar(slots: slots, point: pointer,
+                                                          display: pointerDisplayKey, radius: presentation.waveRadius) : nil
+        let active = direct ?? near?.id
         let breathID = presentation == .horizontalGlass && !compact && !reduceMotion ? active : nil
         if breathingID != breathID {
             breathingID = breathID
@@ -51,61 +54,47 @@ struct EdgeEarMotion<ID: Hashable> {
         let breath = breathID.map { _ in Self.glassBreath(elapsed: time - breathStart) }
         let follow = CGFloat(1 - exp(-max(0, delta) / presentation.responseTime))
         var needsFrames = false
-        var nextWidths: [ID: CGFloat] = [:]
+        var nextReaches: [ID: CGFloat] = [:]
         var samples: [ID: Sample] = [:]
 
         for slot in slots {
             let rest = slot.restFrame.width
             let available = max(rest, slot.maximumWidth) - rest
-            let strength: CGFloat
-            if compact { strength = 0 }
-            else if !wave { strength = slot.id == active ? 1 : 0 }
-            else if slot.id == visiblePeek { strength = 1 }
-            else { strength = influence[slot.id] ?? 0 }
-
-            // Ignore an unrenderably small Gaussian tail. Otherwise a pointer
-            // many rows away could hold a window fractionally wider at rest.
-            let travel = available * strength
-            let target = travel < 0.08 ? rest : rest + travel
-            let previous = min(rest + available, max(rest, widths[slot.id] ?? rest))
+            let strength: CGFloat = !compact && slot.id == active ? (near?.strength ?? 1) : 0
+            let target = rest + available * strength
+            let previous = min(rest + available, max(rest, reaches[slot.id] ?? rest))
             let candidate = compact || reduceMotion ? target : previous + (target - previous) * follow
             let exhausted = abs(candidate - target) < 0.08
-            let width = exhausted ? target : candidate
+            let reach = exhausted ? target : candidate
             let currentBreath = slot.id == breathID ? breath : nil
             if !exhausted || currentBreath != nil { needsFrames = true }
 
             var frame = slot.restFrame
-            frame.size.width = width
-            if slot.side == .right { frame.origin.x = slot.restFrame.maxX - width }
-            nextWidths[slot.id] = width
-            samples[slot.id] = Sample(frame: frame, fraction: available > 0 ? (width - rest) / available : 0,
-                                      breath: currentBreath)
+            frame.size.width = reach
+            if slot.side == .right { frame.origin.x = slot.restFrame.maxX - reach }
+            let fraction = available > 0 ? (reach - rest) / available : 0
+            nextReaches[slot.id] = reach
+            samples[slot.id] = Sample(frame: frame, fraction: fraction, breath: currentBreath)
         }
-        widths = nextWidths
-        return Update(samples: samples, needsFrames: needsFrames)
+        reaches = nextReaches
+        return Update(samples: samples, raised: compact ? nil : visibleHover ?? near?.id, needsFrames: needsFrames)
     }
 
-    private func waveInfluence(slots: [Slot], point: CGPoint?, display: String?,
-                               hovered: ID?, radius: CGFloat) -> [ID: CGFloat] {
-        guard let point, let display else { return hovered.map { [$0: 1] } ?? [:] }
-        let displayed = slots.filter { $0.displayKey == display }
-        let directSide = displayed.first { $0.id == hovered }?.side
-        var strongest = CGFloat.zero
-        var activeColumn: [Slot] = []
-        for side in EdgeTabSide.allCases where directSide == nil || directSide == side {
-            let column = displayed.filter { $0.side == side }
-            guard let first = column.first else { continue }
-            let reach = column.map { widths[$0.id] ?? $0.restFrame.width }.max() ?? first.restFrame.width
-            let distance = side == .left ? point.x - first.restFrame.minX : first.restFrame.maxX - point.x
-            let strength = directSide == nil ? Self.edgeAmplitude(distance: distance, reach: reach, radius: radius) : 1
-            if strength > strongest {
-                strongest = strength
-                activeColumn = column
-            }
+    private func nearestWaveEar(slots: [Slot], point: CGPoint?, display: String?, radius: CGFloat)
+        -> (id: ID, strength: CGFloat)? {
+        guard let point, let display else { return nil }
+        var nearest: (id: ID, strength: CGFloat, verticalDistance: CGFloat)?
+        for slot in slots where slot.displayKey == display && point.y >= slot.restFrame.minY && point.y < slot.restFrame.maxY {
+            let distance = slot.side == .left ? point.x - slot.restFrame.minX : slot.restFrame.maxX - point.x
+            let reach = reaches[slot.id] ?? slot.restFrame.width
+            let verticalDistance = abs(point.y - slot.restFrame.midY)
+            let strength = Self.edgeAmplitude(distance: distance, reach: reach, radius: radius)
+            guard distance >= 0, strength > 0 else { continue }
+            if let nearest, nearest.strength > strength ||
+                (nearest.strength == strength && nearest.verticalDistance <= verticalDistance) { continue }
+            nearest = (slot.id, strength, verticalDistance)
         }
-        return Dictionary(uniqueKeysWithValues: activeColumn.map {
-            ($0.id, Self.gaussian(verticalDistance: point.y - $0.restFrame.midY, radius: radius) * strongest)
-        })
+        return nearest.map { ($0.id, $0.strength) }
     }
 
     static func edgeAmplitude(distance: CGFloat, reach: CGFloat, radius: CGFloat) -> CGFloat {
@@ -115,11 +104,6 @@ struct EdgeEarMotion<ID: Hashable> {
         if distance >= far { return 0 }
         let t = (distance - full) / (far - full)
         return 1 - t * t * (3 - 2 * t)
-    }
-
-    static func gaussian(verticalDistance: CGFloat, radius: CGFloat) -> CGFloat {
-        let ratio = verticalDistance / max(14, radius / 4.2)
-        return exp(-0.5 * ratio * ratio)
     }
 
     private static func glassBreath(elapsed: TimeInterval) -> CGFloat {

@@ -28,6 +28,7 @@ cp "$BIN" "$APP/Contents/MacOS/FloatNotes"
 cp "$ROOT/Info.plist" "$APP/Contents/Info.plist"
 cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 cp "$ROOT/Resources/FloatingBall.png" "$APP/Contents/Resources/FloatingBall.png"
+cp "$ROOT/Sources/FloatNotes/Resources/"{EdgeTabPaperGrain,EdgeTabHills,EdgeTabBambooStone}.png "$APP/Contents/Resources/"
 cp "$ROOT/editor-src/dist/index.html" "$APP/Contents/Resources/editor/index.html"
 for localization in "$ROOT/Resources/"*.lproj; do
   cp -R "$localization" "$APP/Contents/Resources/"
