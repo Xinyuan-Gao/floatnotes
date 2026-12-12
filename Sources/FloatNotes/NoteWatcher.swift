@@ -6,6 +6,7 @@ import AppKit
 /// 关键难点是**避免自激**：本 App 自己落盘也会触发 FSEvents，
 /// 所以 NoteStore 会记录「刚才是谁写的」，这里只对非自己写的事件作出反应。
 final class NoteWatcher {
+    static let attachmentsDidChange = Notification.Name("FloatNotesAttachmentsDidChange")
 
     private var stream: FSEventStreamRef?
     private let path: String
@@ -106,8 +107,15 @@ final class NoteWatcher {
     // MARK: - 事件处理
 
     private func handle(paths: [String]) {
-        // 只关心目录根部的笔记，合并一批同步事件中的不同文件。
-        let mdPaths = paths.filter {
+        // Root Markdown still drives editor reloads. Attachment-only changes
+        // refresh library thumbnails without pretending an image is a note.
+        let attachments = path + "/attachments"
+        let normalizedPaths = paths.map { path in
+            let parent = Self.canonicalPath((path as NSString).deletingLastPathComponent)
+            return (parent as NSString).appendingPathComponent((path as NSString).lastPathComponent)
+        }
+        let mdPaths = normalizedPaths.filter {
+            if $0 == attachments || $0.hasPrefix(attachments + "/") { return true }
             guard $0.hasSuffix(".md") else { return false }
             let directory = ($0 as NSString).deletingLastPathComponent
             return directory == path || Self.canonicalPath(directory) == path
@@ -132,7 +140,12 @@ final class NoteWatcher {
         guard let onExternalChange else { return }
         let store = NoteStore.shared
         let now = Date()
+        let attachments = self.path + "/attachments"
+        if paths.contains(where: { $0 == attachments || $0.hasPrefix(attachments + "/") }) {
+            NotificationCenter.default.post(name: Self.attachmentsDidChange, object: self.path)
+        }
         let ids = Set(paths.compactMap { path -> String? in
+            guard path.hasSuffix(".md"), (path as NSString).deletingLastPathComponent == self.path else { return nil }
             let url = URL(fileURLWithPath: path)
             let id = url.deletingPathExtension().lastPathComponent
             if let written = store.lastSelfWrite(for: store.url(for: id).path),

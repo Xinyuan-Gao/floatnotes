@@ -41,8 +41,10 @@ enum NoteAppearance {
         let installed = requestedPaper.key != "none" && isTextureAvailable(requestedPaper.key)
         let darkPaper = BackgroundCatalog.isDark(requestedPaper.key)
         let theme = validTheme(overrides.theme) ?? validTheme(defaults.theme) ?? "auto"
-        let dark = theme == "auto" ? (installed ? darkPaper : systemDark) : theme == "dark"
-        let paper = installed && darkPaper == dark ? requestedPaper.key : "none"
+        let adaptive = PaperThemes.isAdaptive(requestedPaper.key)
+        let dark = theme == "auto" ? (installed && !adaptive ? darkPaper : systemDark) : theme == "dark"
+        let texture = adaptive && dark ? requestedPaper.key + "-dark" : requestedPaper.key
+        let paper = installed && (adaptive || darkPaper == dark) && isTextureAvailable(texture) ? texture : "none"
         let palette = familyColors[requestedPaper.family] ?? neutralColors
         let opacity = validOpacity(overrides.opacity) ?? validOpacity(defaults.opacity) ?? 1
         return ResolvedNoteAppearance(background: paper, theme: dark ? "dark" : "light",

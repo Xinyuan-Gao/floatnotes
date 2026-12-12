@@ -469,11 +469,12 @@ final class NoteWindowManager: NSObject, NSWindowDelegate {
     }
 
     func moveNoteToTrash(_ id: String, identity: NoteAppearanceIdentity? = nil,
+                         undoBatch: UUID? = nil,
                          completion: @escaping (Result<Void, Error>) -> Void) {
         if let panel = panels[id] { cancelFrameInteraction(for: panel) }
         performFileChange(for: id, identity: identity, completion: completion) { panel in
             do {
-                try NoteStore.shared.moveToTrash(id)
+                try NoteStore.shared.moveToTrash(id, undoBatch: undoBatch)
             } catch {
                 panel?.editorView?.resumeEditing()
                 throw error

@@ -1,5 +1,6 @@
 // Compiled only into the disposable app made by prepare-interaction-review.py.
 import AppKit
+import SwiftUI
 
 @MainActor
 enum LibraryInteractionCheck {
@@ -241,33 +242,24 @@ enum LibraryInteractionCheck {
         let selector = NSSelectorFromString(name)
         return node.responds(to: selector) ? node.perform(selector)?.takeUnretainedValue() : nil
     }
-    // SwiftUI AX nodes are not materialized in this in-process fixture. Deliver real
-    // NSEvents through the window instead, using coordinates in the captured native layout.
+    // Test-only non-interactive layout probes supply the live native coordinates.
+    // The events still travel through the actual SwiftUI button and window.
     static func press(_ identifier: String) async -> Bool {
         await pause(0.1)
-        let width = window.contentView!.bounds.width
-        let height = window.contentView!.bounds.height
-        let toolbarHeight: CGFloat = width < 600 ? 84 : 52
-        let point: CGPoint
-        switch identifier {
-        case "LibraryBeginSelection": point = CGPoint(x: width < 600 ? width - 160 : width - 368, y: height - 26)
-        case "LibrarySelectAll": point = CGPoint(x: 42, y: height - toolbarHeight - 11)
-        case "LibraryDeleteSelected": point = CGPoint(x: width - 107, y: height - toolbarHeight - 11)
-        case "LibraryCancelSelection": point = CGPoint(x: width - 36, y: height - toolbarHeight - 11)
-        default:
-            guard identifier.hasPrefix("LibraryNote.") else { return false }
-            let id = String(identifier.dropFirst("LibraryNote.".count))
-            guard let index = model.visibleNotes.firstIndex(where: { $0.id == id }), index < 5 else { return false }
-            point = CGPoint(x: 150, y: height - toolbarHeight - (model.batchSelection.isSelecting ? 32 : 0) - 33 - CGFloat(index) * 51)
-        }
+        guard let probe = LibraryLayoutProbe.views[identifier]?.value, window.contentView != nil,
+              probe.window === window else { return false }
+        let point = probe.convert(CGPoint(x: probe.bounds.midX, y: probe.bounds.midY), to: nil)
+        print("CLICK \(identifier) \(point)")
         guard let down = NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                                             windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1),
               let up = NSEvent.mouseEvent(with: .leftMouseUp, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime + 0.01,
                                           windowNumber: window.windowNumber, context: nil, eventNumber: 2, clickCount: 1, pressure: 0) else { return false }
         window.makeKeyAndOrderFront(nil)
+        // Dispatch one down/up pair through the normal application queue. Mixing
+        // queued mouse-up with direct window delivery can race SwiftUI tracking,
+        // and direct delivery bypasses the production gutter event monitor.
+        NSApp.postEvent(down, atStart: false)
         NSApp.postEvent(up, atStart: false)
-        window.sendEvent(down)
-        window.sendEvent(up)
         await pause(0.1)
         return true
     }
@@ -295,4 +287,18 @@ enum LibraryInteractionCheck {
             try? png.write(to: base.appendingPathComponent("screenshots/\(name).png"))
         }
     }
+}
+
+// Added only to the disposable copy by prepare-interaction-review.py.
+struct LibraryLayoutProbe: NSViewRepresentable {
+    final class WeakView { weak var value: NSView?; init(_ value: NSView) { self.value = value } }
+    final class Probe: NSView { override func hitTest(_ point: NSPoint) -> NSView? { nil } }
+    static var views: [String: WeakView] = [:]
+    let id: String
+    func makeNSView(context: Context) -> NSView {
+        let view = Probe()
+        Self.views[id] = WeakView(view)
+        return view
+    }
+    func updateNSView(_ view: NSView, context: Context) { Self.views[id] = WeakView(view) }
 }

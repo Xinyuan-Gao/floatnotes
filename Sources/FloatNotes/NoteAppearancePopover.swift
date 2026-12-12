@@ -65,6 +65,7 @@ final class NoteAppearancePopover: NSObject, NSPopoverDelegate {
         session = activeSession
         activePopover.show(relativeTo: rect, of: anchor, preferredEdge: .minY)
         guard activePopover.isShown else { finish(activePopover); return }
+        activePopover.contentViewController?.view.window?.appearance = anchorWindow.effectiveAppearance
         activePopover.contentViewController?.view.window?.sharingType = Settings.shared.windowSharingType
         anchorCloseObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.willCloseNotification, object: anchorWindow, queue: .main
@@ -262,6 +263,7 @@ private struct NoteAppearanceContent: View {
         }
         .padding(15)
         .frame(width: 360)
+        .background(Color(nsColor: .windowBackgroundColor))
         .accessibilityIdentifier("appearance.popover")
         .onExitCommand(perform: close)
     }

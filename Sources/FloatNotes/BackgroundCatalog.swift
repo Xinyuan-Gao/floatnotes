@@ -16,6 +16,9 @@ enum BackgroundCatalog {
 
     static let all: [BackgroundOption] = [
         none,
+        .init(key: "19-wheat-paper", label: L10n.text("暖米 · 麦穗"), family: "米白"),
+        .init(key: "20-mist-mountains", label: L10n.text("雾蓝 · 远山"), family: "雾霾蓝"),
+        .init(key: "21-sage-leaves", label: L10n.text("鼠尾草 · 绿叶"), family: "鼠尾草绿"),
 
         .init(key: "01-grid-apple",       label: L10n.text("方格 · 苹果"),   family: "米白"),
         .init(key: "02-lined-apple",      label: L10n.text("横线 · 苹果"),   family: "米白"),

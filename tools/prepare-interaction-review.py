@@ -3,6 +3,7 @@ Usage: python3 tools/prepare-interaction-review.py /tmp/floatnotes-interaction-r
 """
 from pathlib import Path
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -37,7 +38,7 @@ prefix = '\n'.join(f'setenv({json.dumps(key)}, {json.dumps(str(base / value))}, 
 prefix += f'''
 precondition(Bundle.main.bundleIdentifier == "{bundle}", "isolated bundle identity")
 UserDefaults.standard.set("{base / 'notes'}", forKey: "notesDirectoryPath")
-UserDefaults.standard.set("zhHans", forKey: "appLanguage")
+UserDefaults.standard.set(ProcessInfo.processInfo.environment["FLOATNOTES_REVIEW_LANGUAGE"] ?? "zhHans", forKey: "appLanguage")
 UserDefaults.standard.set(true, forKey: "hasOnboarded")
 UserDefaults.standard.set(false, forKey: "aiEnabled")
 '''
@@ -45,6 +46,21 @@ p.write_text(p.read_text().replace('import AppKit\n', 'import AppKit\n' + prefix
 p = repo / 'Sources/FloatNotes/AppDelegate.swift'
 s = p.read_text().replace('        setupHotKeys()\n', '        // Isolated review copy never registers global hotkeys.\n')
 s = s.replace('    func applicationDidFinishLaunching(_ notification: Notification) {', '''    func applicationDidFinishLaunching(_ notification: Notification) {
+        if CommandLine.arguments.contains("--library-features-check") {
+            installContentDragMonitor()
+            Task { @MainActor in await LibraryFeaturesCheck.run() }
+            return
+        }
+        if CommandLine.arguments.contains("--library-drag-check") {
+            installContentDragMonitor()
+            Task { @MainActor in await LibraryDragSelectionCheck.run() }
+            return
+        }
+        if CommandLine.arguments.contains("--library-design-check") {
+            installContentDragMonitor()
+            Task { @MainActor in await LibraryDesignCheck.run() }
+            return
+        }
         if CommandLine.arguments.contains("--interaction-check") {
             installContentDragMonitor()
             Task { @MainActor in await LibraryInteractionCheck.run() }
@@ -54,10 +70,18 @@ s = s.replace('    func applicationDidFinishLaunching(_ notification: Notificati
 p.write_text(s)
 # Expose private implementation only in the test copy, leaving production encapsulation intact.
 p = repo / 'Sources/FloatNotes/NoteLibraryWindow.swift'
-p.write_text(p.read_text().replace('private ', '').replace('window.title = L10n.text("笔记目录")', 'window.title = "笔记目录 · 隔离验收"'))
+s = p.read_text().replace('private ', '').replace('window.title = L10n.text("笔记目录")', 'window.title = "笔记目录 · 隔离验收"')
+s = re.sub(r'\.accessibilityIdentifier\(("Library[^"\n]*")\)', lambda m: m.group(0) + '.background(LibraryLayoutProbe(id: ' + m.group(1) + '))', s)
+p.write_text(s)
+p = repo / 'Sources/FloatNotes/PaperThemes.swift'
+s = re.sub(r'\.accessibilityIdentifier\(("Library[^"\n]*")\)', lambda m: m.group(0) + '.background(LibraryLayoutProbe(id: ' + m.group(1) + '))', p.read_text())
+p.write_text(s)
 p = repo / 'Sources/FloatNotes/NoteWindowManager.swift'
 p.write_text(p.read_text().replace('private var notesInOperation:', 'var notesInOperation:'))
 shutil.copy2(project / 'tools/verify-library-interactions.swift', repo / 'Sources/FloatNotes/LibraryInteractionCheck.swift')
+shutil.copy2(project / 'tools/verify-library-design.swift', repo / 'Sources/FloatNotes/LibraryDesignCheck.swift')
+shutil.copy2(project / 'tools/verify-library-drag-selection.swift', repo / 'Sources/FloatNotes/LibraryDragSelectionCheck.swift')
+shutil.copy2(project / 'tools/verify-library-features.swift', repo / 'Sources/FloatNotes/LibraryFeaturesCheck.swift')
 subprocess.run(['swift', 'build', '-c', 'debug'], cwd=repo, check=True)
 binary = subprocess.check_output(['swift', 'build', '-c', 'debug', '--show-bin-path'], cwd=repo, text=True).strip()
 app = base / '悬页-隔离验收.app'

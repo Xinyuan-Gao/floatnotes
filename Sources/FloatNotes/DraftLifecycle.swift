@@ -585,6 +585,22 @@ enum DraftAttachmentReferences {
         return names
     }
 
+    /// Preserve document order while reusing the established attachment-name rules.
+    static func orderedImageNames(in markdown: String) -> [String] {
+        var chunks: [(Int, String)] = imageOpener.matches(in: markdown, range: NSRange(markdown.startIndex..., in: markdown)).compactMap { match in
+            guard let range = Range(match.range, in: markdown), let end = imageEnd(in: markdown, after: range.upperBound) else { return nil }
+            return (match.range.location, String(markdown[range.lowerBound..<end]))
+        }
+        if let html = try? NSRegularExpression(pattern: #"<img\b[^>]*>"#, options: [.caseInsensitive]) {
+            chunks += html.matches(in: markdown, range: NSRange(markdown.startIndex..., in: markdown)).compactMap { match in
+                Range(match.range, in: markdown).map { (match.range.location, String(markdown[$0])) }
+            }
+        }
+        var seen: Set<String> = []
+        return chunks.sorted { $0.0 < $1.0 }.flatMap { inMarkdown($0.1, conservative: false).sorted() }
+            .filter { seen.insert($0).inserted }
+    }
+
     private static func isLinkedDestination(in text: String, at start: String.Index) -> Bool {
         var cursor = start
         if cursor > text.startIndex {

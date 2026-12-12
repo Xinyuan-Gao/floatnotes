@@ -352,8 +352,10 @@ final class NoteStore {
         return newID
     }
 
-    func moveToTrash(_ id: String) throws {
+    func moveToTrash(_ id: String, undoBatch: UUID? = nil) throws {
         let target = try existingNoteURL(for: id)
+        let directoryIdentity = appearanceIdentity(for: id)
+        let wasDirectoryPinned = directoryIdentity.map { (try? NoteLibraryPinStore.shared.all().contains($0)) == true } ?? false
         let edgeIdentity = EdgeTabs.shared.isStarted ? appearanceIdentity(for: id) : nil
         guard flushPendingWrite(for: id) else { throw FileChangeError.unsaved(id) }
         let snapshot = try aiSnapshot(id)
@@ -362,7 +364,7 @@ final class NoteStore {
             title: "移入废纸篓 · " + id,
             changes: [.init(target: .note(id), before: bytes, after: nil, expectedVersion: snapshot.version)],
             attachmentReferences: DraftAttachmentReferences.inMarkdown(String(decoding: bytes, as: UTF8.self))))
-        LibraryOperations.shared.showCommitted(record)
+        LibraryDeletionUndo.shared.record(record, filename: id, identity: directoryIdentity, wasPinned: wasDirectoryPinned, batchID: undoBatch)
         // Keep the established Finder restore path as an additional recovery copy.
         // The WAL is authoritative even if Finder Trash is unavailable for this volume.
         LibraryOperations.shared.offerFinderTrashCopy(bytes, filename: target.lastPathComponent)
