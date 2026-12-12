@@ -1,268 +1,203 @@
-# 悬页 (XuanPage)
+# 悬页 XuanPage
 
-> 一个永远浮在所有窗口之上的 macOS 笔记应用。读到什么就选中按一下，笔记自己攒起来，读完了再一起整理。
+**选中一句，接着读。**
 
-[English](#english) · [设计文档](docs/调研与设计方案.md) · [技术验证报告](docs/M0技术验证报告.md)
+在 Mac 上按 `⌥⌘E`，把选中的文字和可用的出处收进今日笔记。笔记浮在阅读资料旁，读完，再整理成本地 Markdown。
 
----
+[快速开始](#start) · [使用演示](#demo) · [快捷键](#shortcuts) · [English](#english)
 
-![笔记窗口](docs/screenshot-note.png)
+![悬页真实浮窗与原创阅读示例并排：左侧选中一句话，右侧笔记保留摘录、来源和自己的想法。](docs/readme/hero.png)
 
-## 它解决什么问题
+<a id="start"></a>
+## 快速开始
 
-一边读文章一边记笔记，通常只有两条路：分屏，或者不停在窗口之间切。分屏会让阅读区变窄，切窗口会打断思路。
+需要 **macOS 14+**、Apple Command Line Tools（含 Swift 5.9+ 与 macOS SDK），以及 **Node.js 20+ / npm**。无需安装完整 Xcode；尚未安装命令行工具时先运行 `xcode-select --install`。
 
-这个应用的做法是把笔记直接浮在最上层。它浮在所有普通窗口之上，也能跟着你进全屏 Space——浏览器全屏看文章、看视频，笔记窗口都不会被盖住。同时点笔记打字**不会把浏览器踢到后台**，你可以一边看着原文一边写。
-
-它还顺手解决了另一个问题：读文章时频繁弹出的窗口本身就是一种打扰。所以划词捕获默认是**静默的**——内容直接存进「今日笔记」，屏幕上只闪一个小胶囊，读完再统一整理归档。
-
-**截图固定**
-
-- `⌥⌘A` 唤起框选，交互和微信截图一样：拖出区域后**还能继续调** —— 拖动选中区域可以整体挪位置，拉八个把手可以改大小，方向键能微调（按住 ⇧ 是 1px）
-- 确认（↵ / 双击 / 点 ✓）之后才真正截图；`esc` 或点 ✗ 取消
-- 截图会变成一个永远置顶的浮动窗口「钉」在屏幕上，**默认按原尺寸 1:1 显示**，不会缩放
-- 可以同时钉多张，用来对照上下文；每张都能拖动、自由缩放
-- **收掉它**：鼠标移上去左上角会出现 `✕`，点一下即可；也可以按 `esc` 或 `⌘W`
-- 右键或 `⌘C` 复制，直接 `⌘V` 就能粘进笔记（作为内嵌图片，不是文件附件）
-- `⌘S` 或右键可以存成 PNG
-- 需要「屏幕录制」权限，首次使用会引导你授权
-
-**写笔记时的格式**
-
-选中文字会浮出一个格式工具栏（BlockNote 自带的那个实测不出现，所以是自己实现的）：
-
-- 行内样式：粗体 / 斜体 / 下划线 / 删除线 / 行内代码
-- **文字颜色**和**高亮**各 9 色
-- 一键转换块类型：正文 / 标题 1-3 / 引用 / 代码块
-- **代码块语言**：text / json / markdown / javascript / typescript / python / bash / sql / yaml / xml / css / go / rust / java
-
-颜色是这里唯一需要解释的地方。**Markdown 本身表达不了颜色**，BlockNote 的
-markdown 导出也会把颜色悄悄丢掉（实测设完 `textColor` 再导出，输出里没有任何颜色信息）。
-所以带色的文字落盘时写成**内联 HTML**：
-
-```markdown
-正常文字，<span style="color:#e03131;background-color:#ffec99">重点</span>，继续正常文字
-```
-
-GitHub、Obsidian、VS Code 的 markdown 预览都认这个写法，笔记目录里的 `.md`
-拿到别处打开也不会掉色。载入时再按同样的规则换回编辑器里的颜色。
-
-代码块语言走的是 markdown 原生的围栏写法（```` ```json ````），本来就能往返，
-不需要额外处理。
-
-**窗口操作**
-
-- 按住笔记内容区的**空白处**（左右内边距、正文下方的空区）就能拖动窗口，不用非得抓顶部那条标题栏
-- 点笔记窗口不会把浏览器踢到后台
-
-## 特性
-
-**捕获**
-
-- `⌥⌘E` 划词捕获，自动带上选中文字、来源标题、来源 URL 和时间
-- 默认静默存入「今日笔记」，只弹一个不抢焦点的提示，不打断阅读
-- 也可以切成「每条摘录弹一个新窗口」
-- 走 macOS 辅助功能 API 读取选中内容，拿不到时退回模拟 ⌘C 并**还原你原来的剪贴板**
-
-**整理**
-
-- `⌥⌘G` 打开整理视图，把当天攒下的摘录逐条勾选归档
-- 归档到已有主题笔记，或现场新建一篇
-- 归档是「移动」不是「复制」，今日笔记作为收件箱当天清空
-- 归档时自动把日期补进标题，保留来源链接
-
-**编辑**
-
-- 基于 BlockNote 的块编辑器，支持斜杠命令、待办、表格、折叠块
-- 标准剪贴板快捷键：⌘X / ⌘C / ⌘V / ⌘A / ⌘Z / ⇧⌘Z
-- 粘贴图片自动落盘到附件目录
-- 8 种正文字体（苹方 / 宋体 / 楷体 / 圆体 / 等宽…）+ 12–26pt 字号
-- **18 种便签纸背景**，10 个色系（米白 / 鼠尾草绿 / 藕粉 / 雾霾蓝 / 深蓝夜空 / 奶油黄 / 薰衣草紫 / 牛皮纸 / 莫兰迪灰…）
-- 每篇笔记独立的透明度、主题、置顶开关
-
-**其他**
-
-- `⌥⌘K` 全局搜索（标题 + 正文）
-- 笔记就是磁盘上的普通 `.md` 文件，可以用 Obsidian / VS Code 直接打开，改动会自动同步回来
-- 会话恢复、附件垃圾回收、导出 RTF / 复制为富文本
-- 无需 Xcode 即可构建
-
-## 安装
-
-需要 macOS 14 或更高。
+目前没有预编译的 GitHub Release，请从源码构建：
 
 ```bash
 git clone https://github.com/Xinyuan-Gao/floatnotes.git
 cd floatnotes
 ./build.sh
-cp -R "dist/悬页.app" /Applications/
+open "dist/悬页.app"
 ```
 
-从悬浮笔记升级时，退出旧应用并从「应用程序」移走旧应用副本。已有的 `~/Documents/悬浮笔记/` 或自定义目录会继续使用，新安装默认保存到 `~/Documents/悬页/`。
+构建脚本会安装编辑器依赖、编译 Swift，并在 `dist/悬页.app` 生成应用。首次构建需要联网下载依赖。确认运行正常后，退出应用，将它从 `dist` 拖入「应用程序」即可安装。
 
-首次使用划词捕获时，按提示在「系统设置 › 隐私与安全性 › 辅助功能」里勾选「悬页」。
+第一次使用：
 
-## 快捷键
+1. 在菜单栏打开悬页，按提示授予「辅助功能」权限。
+2. 回到阅读的应用，选中一句话，按 `⌥⌘E`。默认只出现轻提示，摘录存入今日笔记。
+3. 按 `⌥⌘T` 查看；读完按 `⌥⌘G`，勾选摘录并归档到主题笔记。
 
-| 快捷键 | 功能 |
-|---|---|
-| `⌥⌘E` | 划词捕获（存入今日笔记 / 弹窗） |
-| `⌥⌘G` | 整理今日笔记 |
+**从旧版升级**：先退出旧应用，再替换应用副本，保留笔记目录。已配置的自定义目录继续使用；未配置时，若存在 `~/Documents/悬浮笔记/` 就沿用它，否则默认使用 `~/Documents/悬页/`。替换后若捕获失效，见[权限排查](#permissions)。
+
+<a id="demo"></a>
+## 从一场分享，到一篇自己的笔记
+
+以下画面使用隔离运行的真实应用组件，阅读资料、图示与笔记均为原创示例。
+
+### 01 · 图留在眼前，思路接着走
+
+听一场关于「简单系统」的技术分享，按 `⌥⌘A` 框住关键图。松手后仍可移动选区、拖动把手改大小；按 `↵`、双击或点确认，才会截图并固定。
+
+钉图支持图形、箭头、画笔、马赛克和文字标注。圈出「今日笔记」，再写一句“先记下，再整理”。按 `⌘C` 复制，在笔记里 `⌘V` 粘贴；按 `⌘S` 可另存 PNG。
+
+![真实钉图窗口展示原创分享图：圈出今日笔记，并以手札体标注“先记下，再整理”，底部显示标注工具栏。](docs/readme/pin.png)
+
+### 02 · 摘录带着出处，想法留在旁边
+
+阅读配套文章时，选中“把捕获与整理分开，思路才能继续。”，按 `⌥⌘E`。悬页会保存选中文字、时间，以及原应用能提供的来源标题和 URL；拿不到的出处不会凭空补齐。
+
+按 `⌥⌘T` 打开今日笔记，补上自己的理解。浮窗支持置顶、收起、透明度和独立主题，可在阅读资料旁编辑；也支持作为其他应用全屏 Space 的辅助窗口。按住标题栏或正文空白处可以拖动。
+
+选中文字后，用格式工具栏调整**这段文字**的字体、字号、颜色或高亮；需要统一整篇时，再选“调整整篇同类样式…”。正文、标题、引用可以分别设置。
+
+![真实笔记编辑器的字体面板显示“仅选中文字”，可修改局部字体与字号，笔记使用雾蓝远山纸张主题。](docs/readme/type.png)
+
+### 03 · 读完归档，下次接着用
+
+按 `⌥⌘G` 打开整理视图，勾选今日摘录，确认后移动到「技术分享 · 简单系统」这篇主题笔记，也可以新建目标。归档保留摘录的来源；整理视图提供撤销，若文件后来又被修改，会先检查能否安全恢复。
+
+从菜单栏打开**笔记目录**：搜索标题或正文，右键将常用笔记置顶；用 `↑↓` 选中、`空格` 预览、`↵` 打开。目录置顶只改变列表顺序，与浮窗置顶分开。点“选择”进入批量模式，支持拖选、全选和删除后撤销。
+
+![真实笔记目录将技术分享笔记置顶，右侧叠放同一篇笔记的只读预览；可见搜索、今日笔记和新建入口。](docs/readme/library.png)
+
+## 留在本地，也能继续编辑
+
+笔记正文是普通 **`.md` 文件**，图片放在同一笔记库的 **`attachments/`** 中，以相对路径引用。备份或搬走时，请把笔记和附件一起带上。可用其他编辑器打开，外部改动会由文件监听同步回来；外观、目录置顶等设置另存于本机元数据，不写入正文。
+
+编辑器基于 BlockNote，支持斜杠命令、待办、表格、代码块、行内格式与图片粘贴，也可导出 RTF 或复制富文本。局部字体、字号、颜色等 Markdown 无法直接表达的样式以**内联 HTML** 保存；第三方阅读器可能过滤样式或缺少相应字体，显示效果会有差异。
+
+<a id="shortcuts"></a>
+## 常用快捷键
+
+`⌥` = Option，`⌘` = Command，`⌃` = Control。
+
+| 快捷键 | 动作 |
+| --- | --- |
+| `⌥⌘E` | 捕获选中文字，默认存入今日笔记 |
 | `⌥⌘T` | 打开今日笔记 |
+| `⌥⌘G` | 整理今日摘录 |
+| `⌥⌘A` | 框选截图并固定 |
 | `⌥⌘K` | 搜索笔记 |
-| `⌥⌘N` | 新建空笔记 |
+| `⌥⌘N` | 新建笔记 |
+
+<details>
+<summary>更多窗口、钉图与边签操作</summary>
+
+| 快捷键 / 操作 | 动作与范围 |
+| --- | --- |
 | `⌥⌘H` | 显示 / 隐藏全部笔记 |
 | `⌥⌘R` | 全部收起 / 展开 |
-| `⌥⌘L` | 切换「盖住菜单栏和程序坞」 |
-| `⌥⌘A` | 截图并固定 |
-| `esc` / `⌘W` | 关闭鼠标指向（或最后固定）的那张截图 |
-| `⌥⌘B` | 隐藏 / 显示悬浮球 |
+| `⌥⌘L` | 切换是否盖住菜单栏和 Dock |
+| `⌥⌘B` | 悬页内显示 / 隐藏悬浮球；全局快捷键需在设置中另行分配 |
+| 双击悬浮球 | 新建笔记；球可拖动并靠左右边缘吸附 |
+| `⌃⌥⌘.` | 唤起边签入口 |
+| `⌃⌥⌘/` | 紧急隐藏提词器 |
+| `⌥⌘I` | 划词问 AI，需要先启用并配置 |
+| 框选时方向键 / `⇧` + 方向键 | 移动选区；按住 Shift 以 1 pt 微调 |
+| 框选时 `esc` | 取消截图 |
+| 钉图 `⌘C` / `⌘S` | 复制 / 保存带标注图像 |
+| `esc` / `⌘W` | 关闭鼠标指向或最近固定的钉图 |
+| 编辑时 `⌘Z` / `⇧⌘Z` | 撤销 / 重做 |
 
-悬浮球可以拖到屏幕任意位置，靠近左右边缘时会自动吸附。双击直接新建笔记。觉得它碍事就按 `⌥⌘B` 收起来，或者右键它选「隐藏悬浮球」——菜单栏里也能切。
+快捷键冲突时可从菜单栏使用相同入口。捕获也可在设置中切为“每条摘录新建笔记”。
 
-## 技术上的几个点
+</details>
 
-原生外壳 + Web 编辑器的混合架构。窗口行为交给 AppKit，编辑体验交给 BlockNote。
+<a id="permissions"></a>
+<details>
+<summary>权限与捕获排查</summary>
 
-**永远置顶且能进全屏 Space** 靠三行配置：
+- **划词捕获**需要「系统设置 → 隐私与安全性 → 辅助功能」。优先读取辅助功能选区，必要时向原应用模拟复制并恢复先前剪贴板。原应用不暴露选区、受保护内容或复制受限时可能无法捕获；请回到原文重新选中，再按 `⌥⌘E`。
+- **截图固定**需要「屏幕录制」（部分系统版本称“屏幕与系统音频录制”）。可从悬页菜单栏查看权限状态；授权后按提示重新启动应用。
+- **重建后显示已授权却仍失败**：本地 ad-hoc 签名会随二进制变化，系统记录可能对应旧副本。先确认运行的是刚安装的应用，再重新授予权限。频繁开发时可选用 `./tools/setup-signing.sh` 创建本机签名身份，随后重新构建；脚本会修改本机钥匙串。
+- 仍需清除旧屏幕权限记录时，可手动执行 `tccutil reset ScreenCapture com.xy.floatnotes`，然后重新授权。此命令会重置悬页的屏幕录制权限。
 
-```swift
-panel.level = .floating
-panel.collectionBehavior = [.canJoinAllSpaces,
-                            .fullScreenAuxiliary,   // 能浮在别的 App 的全屏之上
-                            .stationary]
-panel.isFloatingPanel = true
-```
+</details>
 
-**点击笔记不抢焦点**靠的是面板的 `.nonactivatingPanel` 样式。这一点和 App 的激活策略互相独立，所以有 Dock 图标 / 纯菜单栏两种形态都不影响它。
+<details>
+<summary>可选 AI 与联网行为</summary>
 
-**粘贴的图片**通过自定义 URL scheme `floatnotes://` 提供，绕开了 `file://` 下的跨目录读取限制，也不用起本地 HTTP 服务。
+AI 默认关闭，基础记录、编辑与手动整理不要求配置 AI。启用后需配置兼容的 API 地址、模型和凭据；凭据使用本机钥匙串保存。
 
-**笔记背景**是 18 张生成好的便签纸图，压缩版共 2.5 MB 打进 bundle，经 `floatnotes://bg/` 提供给编辑器。背景会**反过来决定主题**——浅底配深字、深底配浅字。不这么做就会出现「深字压深底」这种完全看不清的组合（第一版就是这么翻车的）。
+AI 请求发送前提供目的地址、模型与待发送内容的确认预览。根据所选入口，内容可能包含选中文字、笔记正文、明确选中的标题或图像；确认后会发往你配置的服务。远程地址要求 HTTPS，本机回环服务可使用 HTTP。图像能力需单独配置，不代表所有模型均支持图片。
 
-**截图**走 ScreenCaptureKit。老的 `CGWindowListCreateImage` 在新 SDK 里已经标为 unavailable，所以用的是 `SCContentFilter` + `SCStreamConfiguration`（macOS 14.0 起可用），而不是只支持 15.2+ 的 `captureImage(in:)`。
+笔记中的外部链接、远程图片，以及首次构建的依赖下载也可能涉及网络；“本地 Markdown”不等于应用完全不联网。
 
-**编辑器是单文件 HTML**。React + BlockNote 用 Vite 全部内联进一个 2.6MB 的 `index.html`，WKWebView 直接加载，省掉了 `WKURLSchemeHandler` 之外的全部麻烦。
+</details>
 
-## 项目结构
+<details>
+<summary>已知边界与格式兼容</summary>
 
-```
-floatnotes/
-├── Sources/FloatNotes/          Swift 源码（20 个文件）
-│   ├── NotePanel.swift          置顶面板 / 悬浮球 / 贴边吸附
-│   ├── NoteWindowManager.swift  多窗口 / 层级 / 会话恢复
-│   ├── SelectionCapture.swift   划词捕获（AX API + 剪贴板兜底）
-│   ├── DailyNote.swift          今日笔记
-│   ├── DailyNoteTriage.swift    条目解析与归档
-│   ├── TriageWindow.swift       整理视图
-│   ├── WebEditorView.swift      WKWebView + JS 桥
-│   ├── EditorSchemeHandler.swift  floatnotes:// scheme
-│   └── ...
-├── editor-src/                  BlockNote 编辑器（Vite）
-├── tools/                       图标生成与验证
-├── docs/                        设计文档与各阶段交付报告
-├── build.sh                     一键构建（不需要 Xcode）
-└── Info.plist
-```
+- 来源信息取决于原应用提供的辅助功能数据；不能保证每个应用都能读取选区、标题或 URL。
+- 全屏、窗口层级、多显示器与会议共享行为受 macOS 和其他应用影响。窗口隐藏设置不能作为所有共享客户端均不录入内容的保证。
+- 搜索以子串匹配为主，没有拼音搜索；今日整理的目标为已有或新建笔记，没有标签式归档。
+- 目录预览为只读摘要视图，不是完整编辑器渲染；本地附件可显示缩略图，不会在预览中加载远程图像。
+- Markdown 保存时可能规范化列表符号与格式；内联 HTML、字体和部分块结构在其他工具中的效果需要按目标工具核验。建议编辑重要笔记前先备份整个笔记库。
+- 可用字体随本机实际安装情况变化，新增中文字体按可用字形检测后显示。
 
-## 开发
+</details>
+
+<details>
+<summary>源码、开发与设计记录</summary>
+
+原生 AppKit 管理窗口与系统交互，WKWebView 承载 React / BlockNote 编辑器；Vite 将编辑器打包为本地 HTML，SwiftPM 编译应用。截图使用 ScreenCaptureKit，最低部署目标为 macOS 14。
+
+| 路径 | 内容 |
+| --- | --- |
+| [`Sources/FloatNotes/`](Sources/FloatNotes/) | 原生窗口、捕获、存储、整理与 AI |
+| [`editor-src/`](editor-src/) | 编辑器、行内样式和 Markdown 往返 |
+| [`build.sh`](build.sh) | 编辑器构建、Swift 编译、打包与本机签名 |
+| [`tools/`](tools/) | 图标、验证工具与隔离体验脚本 |
+| [`docs/`](docs/) | 产品设计、各阶段实现与验收记录 |
+
+开发时可运行 `./build.sh debug`；仅重建编辑器可运行 `npm run build --prefix editor-src`。完整构建需要命令行工具与 npm 依赖。默认构建面向本机架构，仓库不提供通用二进制下载。
+
+`--selftest`、`--dom-probe` 等开发诊断会启动应用；其中自检会操作当前配置的笔记库和偏好。请在独立测试库与隔离环境中使用，勿直接针对日常笔记运行。隔离脚本和用例说明见 `tools/` 及对应交付记录。
+
+历史报告反映对应阶段，功能和命令请以当前源码为准：
+
+- [调研与设计方案](docs/调研与设计方案.md) · [产品需求文档](docs/悬页%20FloatNotes%20产品需求文档.md)
+- [M0 技术验证](docs/M0技术验证报告.md) · [M1 MVP](docs/M1可用MVP交付报告.md) · [M2 体验打磨](docs/M2体验打磨交付报告.md)
+- [M3 静默捕获与字体](docs/M3静默捕获与字体交付报告.md) · [M4 今日整理](docs/M4今日笔记整理交付报告.md)
+- [交付与验收总表](docs/WP07-发布门禁与验收总表.md) · [视觉与多语言](docs/WP07.5-视觉与多语言验收.md) · [图标设计](docs/图标交付报告.md)
+
+</details>
+
+<a id="english"></a>
+## English
+
+**Select a line. Keep reading.**
+
+XuanPage is a floating note app for **macOS 14+**. Press `⌥⌘E` to collect selected text into today's note, together with the time and any source title or URL the original app exposes. Capture is quiet by default. Press `⌥⌘T` to review your notes and `⌥⌘G` to move selected excerpts into existing or new topic notes.
+
+- Pin a region with `⌥⌘A`, annotate it, then copy the image into a note.
+- Keep notes beside your reading, with independent themes, opacity and window pinning.
+- Search with `⌥⌘K`; pin frequently used notes in the library and press Space for a read-only preview. Batch selection supports dragging and deletion undo.
+- Edit blocks, tasks, tables and code; change fonts or sizes for just the selected text.
+- Keep Markdown files and relative `attachments/` together. Extra text styles use inline HTML; rendering varies between Markdown tools.
+
+**Build and install:** there is currently no prebuilt GitHub Release. Install Apple's Command Line Tools (`xcode-select --install`, Swift 5.9+ and macOS SDK) and Node.js 20+ with npm, then run:
 
 ```bash
-# 可选但强烈建议：创建稳定的本地签名身份（见下方「关于签名」）
-# 不做的话，每次重新构建后屏幕录制授权都要重给
-./tools/setup-signing.sh
-
-./build.sh                      # 构建 + 打包 .app
-
-# 全链路自检（无需人工，跑完自动退出，exit 0 = 全部通过）
-# 注意：跑之前先退出正在运行的实例，两个实例共用文档目录会互相干扰
-"./dist/悬页.app/Contents/MacOS/FloatNotes" --selftest
-
-# 打印编辑器命中测试结果（用于确定「空白处」范围）
-"./dist/悬页.app/Contents/MacOS/FloatNotes" --dom-probe
-
-# 重新生成图标
-./tools/make-icon.sh
+git clone https://github.com/Xinyuan-Gao/floatnotes.git
+cd floatnotes
+./build.sh
+open "dist/悬页.app"
 ```
 
-自检覆盖二十三个阶段：块编辑器往返、图片粘贴链路、外部文件同步、归档流程、字体与字号是否真正生效、多窗口内存量化等。它会打印实际数值而不是简单的通过与否，比如：
+The first build downloads dependencies. Quit the app before dragging `dist/悬页.app` into Applications. A full Xcode installation is not required. Builds target the local machine's architecture.
 
-```
-[selftest] 编辑器计算样式 = {"family":"\"Kaiti SC\", STKaiti, serif","size":"21px"}
-[selftest] 内存: 5 窗口 | 基线 61.0 MB | 平均 87.3 MB
-[selftest] 归档 2 条 → 自检主题笔记；今日笔记剩 1 条，目标笔记收到 2 条
-```
+Grant **Accessibility** for text capture and **Screen Recording** for region capture in System Settings → Privacy & Security. Selection and source capture depend on the original app; some content cannot be read. Rebuilding with an ad-hoc signature may require granting permissions again.
 
-### 关于签名
+Upgrading preserves the configured notes directory. Without a custom location, an existing `~/Documents/悬浮笔记/` is reused; otherwise the default is `~/Documents/悬页/`. Keep that folder and its attachments when replacing the app.
 
-macOS 的屏幕录制授权是按**代码签名**认的。
+AI is optional and off by default. When enabled, requests show the destination, model and outgoing content for confirmation before sending to your configured service. Local Markdown storage does not imply that every feature is offline.
 
-ad-hoc 签名的 designated requirement 是 `cdhash H"..."`，而 cdhash 随二进制变化——每重新构建一次，系统就当成另一个 App：授权作废，而且系统设置里会留下同名旧记录（显示「已开启」，但对当前版本并不生效，非常误导）。
-
-`tools/setup-signing.sh` 会创建一个自签名证书身份，让 DR 变成：
-
-```
-identifier "com.xy.floatnotes" and certificate root = H"<证书哈希>"
-```
-
-证书和 bundle id 都不变，所以**授权一次就长期有效**。实测两个内容完全不同的二进制，DR 逐字一致。
-
-身份只在你本机创建，仓库里不含任何证书。不想要它就把那个钥匙串删掉，`build.sh` 会自动回退到 ad-hoc。
-
-### 权限排查
-
-如果按了快捷键没反应，先看菜单栏里的「屏幕录制权限」那一项：
-
-- **未授权** → 点它，按提示走一遍
-- **已授权但还是不出框选** → 多半是授权的对象和当前运行的二进制对不上，跑一次 `./tools/setup-signing.sh` 再用 `tccutil reset ScreenCapture com.xy.floatnotes` 清掉旧记录重新授权
-
-> 另有一个排查上的坑：**从终端直接执行 `.app` 里的二进制会继承终端的权限身份**，`CGPreflightScreenCaptureAccess()` 会返回 `true`，让人误以为权限没问题。要确认真实状态，用 `open -n "/Applications/悬页.app" --args --perm-check /tmp/p.txt`，那个才是 App 自己的判定。
-
-## 实测数据
-
-| 项 | 数值 |
-|---|---|
-| .app 体积 | 4.7 MB |
-| 可执行文件 | 1.1 MB |
-| 基线内存 | 61 MB |
-| 每个笔记窗口增量 | 约 5.2 MB |
-| 自检覆盖 | 23 个阶段（含截图链路与快捷键关闭、真实打字落盘、滚动可用性、颜色进出 md 的往返、剪贴板回环、背景链路） |
-
-## 文档
-
-各阶段的设计与验证记录都在 [`docs/`](docs/)：
-
-- [调研与设计方案](docs/调研与设计方案.md) — 开源生态调研、技术选型、架构设计
-- [M0 技术验证报告](docs/M0技术验证报告.md) — 置顶、跨全屏、不抢焦点等核心假设的实测
-- [M1 可用 MVP 交付报告](docs/M1可用MVP交付报告.md)
-- [M2 体验打磨交付报告](docs/M2体验打磨交付报告.md) — 划词捕获、FSEvents 同步、搜索
-- [M3 静默捕获与字体交付报告](docs/M3静默捕获与字体交付报告.md)
-- [M4 今日笔记整理交付报告](docs/M4今日笔记整理交付报告.md)
-- [图标交付报告](docs/图标交付报告.md)
-
-报告里记录了一些踩过的坑，比如 FSEvents 回调把 `char**` 错当 `NSArray` 导致的段错误、`CGContext.drawLinearGradient` 默认不绘制起止点之外区域导致图标圆角破洞、字号设置被 BlockNote 的 `.bn-default-styles` 覆盖而长期失效，以及纯代码创建的 App 缺少主菜单导致 ⌘C/⌘V 完全没有入口。
-
-## 已知限制
-
-- 划词捕获依赖辅助功能权限。若菜单打开后无法读取原应用的选区，请回到原文选中文字，再按 `⌥⌘E`。
-- 归档目标只支持已有笔记或新建，没有目录层级和标签
-- 归档不可撤销
-- 搜索是子串匹配，没有分词和拼音
-- Markdown 首次保存会把 `- ` 规范成 `* `（一次性，之后幂等）
-
-## 许可
-
-[MIT](LICENSE)
+[Back to top](#悬页-xuanpage) · [MIT License](LICENSE)
 
 ---
 
-<a name="english"></a>
-## English
-
-XuanPage is an always-on-top note-taking app for macOS. Select text in any app, hit `⌥⌘E`, and the excerpt is silently appended to today's note with its source title and URL — no window popping up to interrupt your reading. Hit `⌥⌘G` to triage what you've collected and file entries into topic notes.
-
-Notes are plain `.md` files on disk. The window floats above everything including other apps' fullscreen Spaces, and clicking it doesn't steal focus from what you're reading.
-
-Built with AppKit for window behaviour and BlockNote (in a WKWebView) for the block editor. No Xcode required — `./build.sh` produces a 4.7 MB app.
-
-MIT licensed.
+开源许可：[MIT](LICENSE)
