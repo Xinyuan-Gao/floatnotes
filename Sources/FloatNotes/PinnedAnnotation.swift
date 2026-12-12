@@ -100,6 +100,7 @@ struct PinnedAnnotation {
         var style: Style
         var weight = 1
         var ink: Ink = .red
+        var fontFamily = "system"
         fileprivate let sourceSize: CGSize
 
         init(tool: Tool, sourceSize: CGSize) {
@@ -131,7 +132,7 @@ struct PinnedAnnotation {
             let scales: [CGFloat] = [0.015, 0.021, 0.029, 0.042]
             let scale = scales[min(max(0, weight), scales.count - 1)]
             let textReference = min(max(referenceLength, 650), 2_300)
-            return .systemFont(ofSize: textReference * scale * targetScale(in: target), weight: .medium)
+            return FontCatalog.nativeFont(for: fontFamily, size: textReference * scale * targetScale(in: target))
         }
 
         func textInsets(in target: CGRect) -> CGSize {

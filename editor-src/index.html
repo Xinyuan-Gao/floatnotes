@@ -513,6 +513,10 @@
       }
       .fn-style-slot { padding-inline: 3px; font-weight: 650; }
       .fn-style-scope {
+        position: sticky;
+        top: -7px;
+        z-index: 2;
+        background: var(--fn-format-surface);
         min-height: 16px;
         margin: 4px 1px;
         padding-inline: 3px;
@@ -561,6 +565,8 @@
         gap: 1px;
         font-size: 11px;
       }
+      .fn-font-list { max-height: 190px; overflow-y: auto; overscroll-behavior: contain; }
+      .fn-scope-switch { width: 100%; color: var(--fn-format-active-text); font-size: 11px; }
       .fn-style-actions { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
       .fn-style-actions .fn-format-option {
         height: auto;

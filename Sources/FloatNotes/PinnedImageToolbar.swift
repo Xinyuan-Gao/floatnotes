@@ -219,7 +219,9 @@ final class PinnedImageToolbar: NSView {
     private lazy var stripDividers = (0..<2).map { _ in divider(in: strip) }
     private lazy var propertyDividers = (0..<2).map { _ in divider(in: properties) }
     private var stripButtons: [PinnedImageToolbarButton] { toolButtons + [undo, ocr, ai, insert, copy, overflow, optionsOverflow] }
-    private var propertyButtons: [PinnedImageToolbarButton] { [style] + weights + inks }
+    private lazy var fontChoice = button("textformat", L10n.text("字体"), "PinnedImageFont", in: properties,
+                                         action: #selector(showFonts(_:)))
+    private var propertyButtons: [PinnedImageToolbarButton] { [style, fontChoice] + weights + inks }
     private var weightTitles: [String] {
         switch tool {
         case .mosaic: [L10n.text("小"), L10n.text("中"), L10n.text("大")]
@@ -290,6 +292,8 @@ final class PinnedImageToolbar: NSView {
         ocr.isEnabled = !isWorking
         insert.isEnabled = !isWorking
         if let options {
+            fontChoice.toolTip = L10n.text("字体") + " · " + FontCatalog.label(for: options.fontFamily)
+            fontChoice.setAccessibilityValue(FontCatalog.label(for: options.fontFamily))
             let label = options.style.title
             style.title = label
             style.toolTip = L10n.text("标注样式 · \(label)")
@@ -387,7 +391,7 @@ final class PinnedImageToolbar: NSView {
             ($0.element, compact ? ($0.offset == 3 ? 23 : 18) : 27)
         }
         let secondDivider: [Slot] = colorSlots.isEmpty ? [] : [(propertyDividers[1], 6)]
-        let remainder = [(propertyDividers[0], CGFloat(6))] + weightSlots
+        let remainder: [Slot] = (tool == .text ? [(fontChoice, CGFloat(28))] : []) + [(propertyDividers[0], CGFloat(6))] + weightSlots
         let reserved = width(of: [remainder + secondDivider + colorSlots])
         if available - reserved >= 48 {
             let styleWidth = configureStyle(available: available - reserved)
@@ -498,10 +502,37 @@ final class PinnedImageToolbar: NSView {
         changeOptions { $0.style = tool.styles[sender.tag] }
     }
 
+    func buildFontMenu() -> NSMenu {
+        let menu = NSMenu(title: L10n.text("字体"))
+        for (index, font) in FontCatalog.all.enumerated() {
+            let item = NSMenuItem(title: font.label, action: #selector(selectFont(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = index
+            item.state = font.key == options?.fontFamily ? .on : .off
+            item.attributedTitle = NSAttributedString(string: font.label, attributes: [
+                .font: FontCatalog.nativeFont(for: font.key, size: 14)
+            ])
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    @objc private func selectFont(_ sender: NSMenuItem) {
+        guard FontCatalog.all.indices.contains(sender.tag) else { return }
+        changeOptions { $0.fontFamily = FontCatalog.all[sender.tag].key }
+    }
+
+    @objc private func showFonts(_ sender: NSButton) { show(buildFontMenu(), by: sender) }
+
     @objc private func showStyles(_ sender: NSButton) { show(buildStyleMenu(), by: sender) }
 
     @objc private func showOptions(_ sender: NSButton) {
         let menu = buildStyleMenu()
+        if tool == .text {
+            let item = NSMenuItem(title: L10n.text("字体"), action: nil, keyEquivalent: "")
+            item.submenu = buildFontMenu()
+            menu.addItem(item)
+        }
         menu.addItem(.separator())
         for (index, title) in weightTitles.enumerated() {
             addItem("\(weightLabel) · \(title)", to: menu, action: #selector(selectWeight(_:)), tag: index,

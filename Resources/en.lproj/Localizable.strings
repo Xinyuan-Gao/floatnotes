@@ -966,3 +966,23 @@
 "已恢复 %lld 篇，%lld 篇存在冲突，请在修改记录中恢复" = "Restored %lld notes; %lld have conflicts. Recover them from Change History.";
 "笔记已恢复，部分目录置顶未能恢复" = "Notes restored; some library pins could not be restored.";
 "修改记录" = "Change History";
+
+"手札体" = "Hannotate";
+
+"翩翩体" = "HanziPen";
+
+"娃娃体" = "Wawati";
+
+"行楷" = "Xingkai";
+
+"魏碑" = "Weibei";
+
+"隶变" = "Libian";
+
+"报隶" = "Baoli";
+
+"凌慧体" = "LingWai";
+
+"雅痞体" = "Yuppy";
+
+"字体" = "Font";

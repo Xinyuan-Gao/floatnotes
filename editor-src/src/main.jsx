@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
-import { BlockNoteSchema, blockToNode, createBlockSpec, docToBlocks, inlineContentToNodes } from "@blocknote/core";
+import { BlockNoteSchema, blockToNode, createBlockSpec, createStyleSpec, docToBlocks, inlineContentToNodes } from "@blocknote/core";
 import { useCreateBlockNote } from "@blocknote/react";
 import { BlockNoteView } from "@blocknote/mantine";
 import remarkGfm from "remark-gfm";
@@ -253,7 +253,31 @@ function requestUpload(file) {
 // ── 编辑器 ─────────────────────────────────────────────────
 // BlockNote 的 Markdown 转换器支持 <hr>，默认块集合会将其丢弃。
 const renderHorizontalRule = () => ({ dom: document.createElement("hr") });
+const inlineTypography = (type, property, normalize) => createStyleSpec(
+  { type, propSchema: "string" }, {
+    render: (value) => {
+      const dom = document.createElement("span");
+      dom.style[property] = normalize(value) || "";
+      return { dom };
+    },
+    parse: (element) => property === "fontSize" ? normalizeSize(element.style[property]) : normalize(element.style[property]) || undefined,
+  },
+);
+const normalizeSize = (value) => {
+  const match = /^(\d+(?:\.\d+)?)(?:px|pt)?$/.exec(String(value));
+  const size = match && Number(match[1]);
+  return size >= 8 && size <= 96 ? String(size) : undefined;
+};
+// Values come from the native catalog. Never permit arbitrary CSS declarations.
+const normalizeFamily = (value) => typeof value === "string" && value.length < 240 &&
+  /^[\w\s,'".\-]+$/.test(value) ? value.replaceAll('"', "'") : undefined;
 const editorSchema = BlockNoteSchema.create().extend({
+  styleSpecs: {
+    fontSize: inlineTypography("fontSize", "fontSize", (value) => {
+      const size = normalizeSize(value); return size ? `${size}px` : undefined;
+    }),
+    fontFamily: inlineTypography("fontFamily", "fontFamily", normalizeFamily),
+  },
   blockSpecs: {
     horizontalRule: createBlockSpec(
       { type: "horizontalRule", propSchema: {}, content: "none" },
@@ -361,11 +385,11 @@ function withInlineTokens(doc) {
   const clone = JSON.parse(snapshot);
   const prefix = inlineTokenPrefix(snapshot);
   mapStyledText(clone, (inline) => {
-    const { textColor, backgroundColor, underline, ...styles } = inline.styles || {};
+    const { textColor, backgroundColor, underline, fontSize, fontFamily, ...styles } = inline.styles || {};
     const fg = textColor === "default" ? undefined : textColor;
     const bg = backgroundColor === "default" ? undefined : backgroundColor;
-    if (!fg && !bg && !underline) return [inline];
-    store.push({ text: inline.text, textColor: fg, backgroundColor: bg, underline });
+    if (!fg && !bg && !underline && !fontSize && !fontFamily) return [inline];
+    store.push({ text: inline.text, textColor: fg, backgroundColor: bg, underline, fontSize, fontFamily });
     return [{ ...inline, text: inlineToken(prefix, store.length - 1), styles }];
   });
   return [clone, store, prefix];
@@ -383,6 +407,8 @@ function expandInlineTokens(md, store, prefix) {
       css.push("background-color:" + (HIGHLIGHT_HEX[e.backgroundColor] || e.backgroundColor));
     }
     if (e.underline) css.push("text-decoration:underline");
+    if (normalizeSize(e.fontSize)) css.push("font-size:" + normalizeSize(e.fontSize) + "px");
+    if (normalizeFamily(e.fontFamily)) css.push("font-family:" + normalizeFamily(e.fontFamily));
     // 不嵌套两层标签：一个 span 同时带前景和背景，导入时正则也好解析
     return '<span style="' + css.join(";") + '">' + escapeHtml(e.text) + "</span>";
   });
@@ -450,8 +476,10 @@ function extractInlineTokens(md) {
       const textColor = hexToName(fg, COLOR_HEX);
       const backgroundColor = hexToName(bg, HIGHLIGHT_HEX);
       const underline = /(?:^|;)\s*text-decoration(?:-line)?:\s*underline\s*(?:;|$)/i.test(css);
-      if (!textColor && !backgroundColor && !underline) return text;
-      store.push({ text: unescapeHtml(text), textColor, backgroundColor, underline });
+      const fontSize = normalizeSize(/(?:^|;)\s*font-size:\s*([^;]+)/i.exec(css)?.[1]);
+      const fontFamily = normalizeFamily(/(?:^|;)\s*font-family:\s*([^;]+)/i.exec(css)?.[1]);
+      if (!textColor && !backgroundColor && !underline && !fontSize && !fontFamily) return text;
+      store.push({ text: unescapeHtml(text), textColor, backgroundColor, underline, fontSize, fontFamily });
       return inlineToken(prefix, store.length - 1);
     }
   );
@@ -476,6 +504,8 @@ function applyInlineTokens(blocks, store, prefix) {
       if (entry.textColor) styles.textColor = entry.textColor;
       if (entry.backgroundColor) styles.backgroundColor = entry.backgroundColor;
       if (entry.underline) styles.underline = true;
+      if (entry.fontSize) styles.fontSize = entry.fontSize;
+      if (entry.fontFamily) styles.fontFamily = entry.fontFamily;
       fragments.push({ ...inline, text: entry.text, styles });
       last = match.index + match[0].length;
     }
@@ -707,9 +737,95 @@ function FormatPalette({ kind, active, onSelect }) {
   );
 }
 
-function TextStylePanel({ slot, showCodeHint, textStyles, editable, onSelectSlot, onChange, onReset, onPromote, onPin }) {
+function captureTypographySelection(editor) {
+  const { doc, selection } = editor._tiptapEditor.state;
+  return selection.empty ? null : { doc, selection };
+}
+
+// Display the font of the actual text range/caret, independently of the note's
+// paragraph defaults. Resolve unmarked text per block; never infer a whole mixed
+// selection from its first character or show a stale inline font after moving away.
+function typographyFontContext(editor, textStyles, snapshot = editor._tiptapEditor.state) {
+  const { doc, selection } = snapshot;
+  const entries = [];
+  const primaryFamily = (css) => normalizeFamily(css)?.split(",")[0].trim().replace(/^'|'$/g, "").toLowerCase();
+  const collect = (marks, parent) => {
+    const inline = marks.find(mark => mark.type.name === "fontFamily")?.attrs.stringValue;
+    const slot = styleSlotForBlock({ type: parent.type.name, props: parent.attrs });
+    if (!inline && parent.type.name === "codeBlock") {
+      entries.push({ identity: "code", label: t("monospace"), inheritsFamily: true });
+      return;
+    }
+    const css = inline || textStyles.styles[slot || "body"]?.cssFamily;
+    const font = textStyles.fonts.find(font => normalizeFamily(font.css) === normalizeFamily(css)) ||
+      textStyles.fonts.find(font => primaryFamily(font.css) === primaryFamily(css));
+    entries.push({ identity: font?.id || normalizeFamily(css) || "unknown", family: font?.id,
+      label: font?.label || t("font"), inheritsFamily: !inline });
+  };
+  if (selection.empty) {
+    collect(editor._tiptapEditor.state.storedMarks ?? selection.$from.marks(), selection.$from.parent);
+  } else {
+    doc.nodesBetween(selection.from, selection.to, (node, _pos, parent) => {
+      if (node.isText) collect(node.marks, parent);
+    });
+  }
+  if (!entries.length) return { label: t("font"), inheritsFamily: false };
+  const mixedFamily = entries.some(entry => entry.identity !== entries[0].identity);
+  return mixedFamily
+    ? { label: t("mixedFonts"), mixedFamily: true, inheritsFamily: false }
+    : { ...entries[0], inheritsFamily: entries.every(entry => entry.inheritsFamily) };
+}
+
+function selectionAppearance(editor, textStyles, slot, snapshot) {
+  const fallback = textStyles.styles[slot];
+  if (!snapshot || snapshot.doc !== editor._tiptapEditor.state.doc) return fallback;
+  let first;
+  snapshot.doc.nodesBetween(snapshot.selection.from, snapshot.selection.to, (node) => {
+    if (!first && node.isText) first = node;
+  });
+  const marks = Object.fromEntries((first?.marks || []).map(mark => [mark.type.name, mark.attrs.stringValue ?? true]));
+  const point = editor._tiptapEditor.view.domAtPos(snapshot.selection.from);
+  const element = point.node.nodeType === Node.TEXT_NODE ? point.node.parentElement : point.node;
+  const computed = element instanceof Element ? getComputedStyle(element) : null;
+  const font = typographyFontContext(editor, textStyles, snapshot);
+  return { ...fallback, size: Number(normalizeSize(marks.fontSize)) || parseFloat(computed?.fontSize) || fallback.size,
+    minSize: 8, maxSize: 96, inheritsSize: !marks.fontSize,
+    inheritsFamily: font.inheritsFamily, family: font.family, mixedFamily: font.mixedFamily, bold: !!marks.bold, italic: !!marks.italic,
+    color: marks.textColor || "default" };
+}
+
+function applySelectionTypography(editor, snapshot, style, textStyles, slot, reset = false) {
+  const tiptap = editor._tiptapEditor;
+  if (!editor.isEditable || !snapshot || snapshot.doc !== tiptap.state.doc || snapshot.selection.empty) return false;
+  // A formatting session never widens when focus or the live selection changes.
+  tiptap.view.dispatch(tiptap.state.tr.setSelection(snapshot.selection).setMeta("fnTypography", true));
+  editor.focus();
+  const appearance = selectionAppearance(editor, textStyles, slot, snapshot);
+  if (reset) {
+    editor.removeStyles({ fontSize: "", fontFamily: "" });
+  } else {
+    const styles = {};
+    if (style.step !== undefined) styles.fontSize = String(clamp(Math.round(appearance.size) + style.step, 8, 96));
+    if (style.family === "global") editor.removeStyles({ fontFamily: "" });
+    else if (style.family) {
+      const font = textStyles.fonts.find(font => font.id === style.family);
+      if (font) styles.fontFamily = normalizeFamily(font.css);
+    }
+    if (style.bold === false) editor.removeStyles({ bold: true });
+    else if (style.bold) styles.bold = true;
+    if (style.italic === false) editor.removeStyles({ italic: true });
+    else if (style.italic) styles.italic = true;
+    if (style.color !== undefined) styles.textColor = style.color;
+    if (Object.keys(styles).length) editor.addStyles(styles);
+  }
+  snapshot.doc = tiptap.state.doc;
+  snapshot.selection = tiptap.state.selection;
+  return true;
+}
+
+function TextStylePanel({ slot, showCodeHint, textStyles, editable, selectionOnly, appearance: selectedAppearance, onScopeChange, onSelectSlot, onChange, onReset, onPromote, onPin }) {
   const [promoted, setPromoted] = useState(false);
-  const appearance = textStyles.styles[slot];
+  const appearance = selectedAppearance || textStyles.styles[slot];
   const { label } = TEXT_STYLE_SLOTS[slot];
 
   return (
@@ -717,7 +833,7 @@ function TextStylePanel({ slot, showCodeHint, textStyles, editable, onSelectSlot
       <div className="fn-style-slots" role="group" aria-label={t("styleSlots")}>
         {Object.entries(TEXT_STYLE_SLOTS).map(([id, item]) => (
           <button key={id} type="button" className="fn-style-slot fn-format-button" data-slot={id}
-                  aria-label={item.label} aria-pressed={slot === id} onClick={() => {
+                  aria-label={item.label} aria-pressed={slot === id} disabled={selectionOnly} onClick={() => {
                     setPromoted(false);
                     onSelectSlot(id);
                   }}>
@@ -726,9 +842,11 @@ function TextStylePanel({ slot, showCodeHint, textStyles, editable, onSelectSlot
         ))}
       </div>
       <div className="fn-style-scope" role="status">
-        {promoted ? t("promoted")
+        {selectionOnly ? (editable ? t("selectionOnly") : t("selectionExpired")) : promoted ? t("promoted")
           : showCodeHint ? t("monospaceHint") : t("applyStyle", { style: label })}
       </div>
+      {selectionOnly && <button type="button" className="fn-format-option fn-scope-switch"
+        onClick={onScopeChange}>{t("editWholeStyle")}</button>}
       <div className="fn-style-controls">
         <div className="fn-format-size-row">
           <span>{t("fontSize")}</span>
@@ -756,8 +874,8 @@ function TextStylePanel({ slot, showCodeHint, textStyles, editable, onSelectSlot
           ))}
         </div>
       </div>
-      <div className="fn-format-options">
-        <FormatOption label={t("inherit")} fontId="global" selected={appearance.inheritsFamily}
+      <div className="fn-format-options fn-font-list">
+        <FormatOption label={selectionOnly ? t("inheritParagraph") : t("inherit")} fontId="global" selected={appearance.inheritsFamily}
                       onClick={() => onChange({ family: "global" })} />
         {textStyles.fonts.map(({ id, label, css }) => (
           <FormatOption key={id} label={label} fontId={id} css={css}
@@ -767,12 +885,12 @@ function TextStylePanel({ slot, showCodeHint, textStyles, editable, onSelectSlot
       </div>
       <div className="fn-style-actions fn-format-popover-footer">
         <button type="button" className="fn-format-option" disabled={!editable} onClick={onReset}>
-          {t("resetStyle", { style: label })}
+          {selectionOnly ? t("resetSelectionTypography") : t("resetStyle", { style: label })}
         </button>
-        <button type="button" className="fn-format-option" disabled={!editable} onClick={() => {
+        {!selectionOnly && <button type="button" className="fn-format-option" disabled={!editable} onClick={() => {
           onPromote();
           setPromoted(true);
-        }}>{t("promote")}</button>
+        }}>{t("promote")}</button>}
         {onPin && <button type="button" className="fn-format-option" onClick={onPin}>{t("pinToolbar")}</button>}
       </div>
     </>
@@ -790,6 +908,8 @@ function FormatToolbar({ editor, dark, textStyles, onTextStyleChange, selection,
   const popoverRef = useRef(null);
   const position = useFloatingPosition(toolbarRef, selection?.rect);
   const menuOpen = Boolean(menu);
+  const typographySelection = useRef(null);
+  const dockSelection = useRef(null);
 
   const update = useCallback(() => {
     setContext({
@@ -803,8 +923,13 @@ function FormatToolbar({ editor, dark, textStyles, onTextStyleChange, selection,
   useEffect(() => {
     update();
     const tiptap = editor._tiptapEditor;
-    tiptap.on("transaction", update);
-    return () => tiptap.off("transaction", update);
+    const changed = ({ transaction }) => {
+      if (transaction.selectionSet && !transaction.docChanged && !transaction.getMeta("fnTypography") && !document.querySelector(".fn-format-popover"))
+        dockSelection.current = captureTypographySelection(editor);
+      update();
+    };
+    tiptap.on("transaction", changed);
+    return () => tiptap.off("transaction", changed);
   }, [editor, update]);
 
   useEffect(() => {
@@ -848,8 +973,7 @@ function FormatToolbar({ editor, dark, textStyles, onTextStyleChange, selection,
   const activeKind = BLOCK_KINDS.find(([kind, , props]) => blockMatches(block, kind, props));
   const cursorSlot = styleSlotForBlock(block);
   const cursorStyle = textStyles.styles[cursorSlot];
-  const fontLabel = code ? t("monospace")
-    : textStyles.fonts.find(({ id }) => id === cursorStyle?.family)?.label ?? t("font");
+  const fontLabel = typographyFontContext(editor, textStyles).label;
   const formatDisabled = !editable || code;
 
   const apply = (action) => {
@@ -870,8 +994,10 @@ function FormatToolbar({ editor, dark, textStyles, onTextStyleChange, selection,
             disabled={!editable || options.disabled}
             onClick={(event) => {
               const anchor = event.currentTarget;
+              if (kind === "typography" && menu?.kind !== kind)
+                typographySelection.current = captureTypographySelection(editor);
               setMenu((open) => open?.kind === kind ? null : {
-                kind, anchor, slot: cursorSlot || "body", showCodeHint: code,
+                kind, anchor, slot: cursorSlot || "body", showCodeHint: code, selectionOnly: kind === "typography" && !!typographySelection.current,
               });
             }}>
       {typeof content === "string" ? <span className="fn-format-trigger-label">{content}</span> : content}
@@ -895,8 +1021,15 @@ function FormatToolbar({ editor, dark, textStyles, onTextStyleChange, selection,
         {!floating && <>
           <div className="fn-format-group" data-group="typography" role="group" aria-label={t("typography")}>
             {trigger("typography", t("font"), fontLabel)}
-            {cursorStyle && <FontSizeStepper slot={cursorSlot} appearance={cursorStyle} editable={editable}
-                                            onChange={(style) => onTextStyleChange({ slot: cursorSlot, style })} />}
+            {cursorStyle && <FontSizeStepper slot={cursorSlot} appearance={context.hasSelection ? selectionAppearance(editor, textStyles, cursorSlot, captureTypographySelection(editor)) : cursorStyle} editable={editable}
+                                            onChange={(style) => {
+                                              const snapshot = dockSelection.current || captureTypographySelection(editor);
+                                              if (snapshot) {
+                                                dockSelection.current = snapshot;
+                                                applySelectionTypography(editor, snapshot, style, textStyles, cursorSlot);
+                                                update();
+                                              } else onTextStyleChange({ slot: cursorSlot, style });
+                                            }} />}
           </div>
           {separator("typography")}
         </>}
@@ -938,10 +1071,24 @@ function FormatToolbar({ editor, dark, textStyles, onTextStyleChange, selection,
         <FormatPopover key={menu.kind} kind={menu.kind} anchor={menu.anchor} dark={dark}
                        toolbarPosition={position} popoverRef={popoverRef}>
           {menu.kind === "typography" && (
-            <TextStylePanel slot={menu.slot} showCodeHint={menu.showCodeHint} textStyles={textStyles} editable={editable}
+            <TextStylePanel slot={menu.slot} showCodeHint={menu.showCodeHint} textStyles={textStyles}
+                            selectionOnly={menu.selectionOnly}
+                            appearance={menu.selectionOnly ? selectionAppearance(editor, textStyles, menu.slot, typographySelection.current) : null}
+                            editable={editable && (!menu.selectionOnly || typographySelection.current?.doc === editor._tiptapEditor.state.doc)}
+                            onScopeChange={() => setMenu({ ...menu, selectionOnly: false })}
                             onSelectSlot={(slot) => setMenu({ ...menu, slot, showCodeHint: false })}
-                            onChange={(style) => onTextStyleChange({ slot: menu.slot, style })}
-                            onReset={() => onTextStyleChange({ slot: menu.slot, reset: true })}
+                            onChange={(style) => {
+                              if (menu.selectionOnly) {
+                                applySelectionTypography(editor, typographySelection.current, style, textStyles, menu.slot);
+                                update();
+                              } else onTextStyleChange({ slot: menu.slot, style });
+                            }}
+                            onReset={() => {
+                              if (menu.selectionOnly) {
+                                applySelectionTypography(editor, typographySelection.current, {}, textStyles, menu.slot, true);
+                                update();
+                              } else onTextStyleChange({ slot: menu.slot, reset: true });
+                            }}
                             onPromote={() => onTextStyleChange({ promote: true })}
                             onPin={floating ? () => { setMenu(null); onPin(); } : undefined} />
           )}

@@ -547,12 +547,13 @@ final class PinnedImageView: NSView {
             options.weight = weight
         }
         if let index = values["ink"] as? Int, let ink = PinnedAnnotation.Ink(rawValue: index) { options.ink = ink }
+        if let family = values["fontFamily"] as? String { options.fontFamily = family }
         return options
     }
 
     private func applyOptions(_ options: PinnedAnnotation.Options) {
         guard let tool = activeTool, let style = tool.styles.firstIndex(of: options.style) else { return }
-        UserDefaults.standard.set(["style": style, "weight": options.weight, "ink": options.ink.rawValue],
+        UserDefaults.standard.set(["style": style, "weight": options.weight, "ink": options.ink.rawValue, "fontFamily": options.fontFamily],
                                   forKey: "pinnedAnnotationOptions.\(tool.rawValue)")
         if let editor = textSession?.editor {
             textSession?.options = options
