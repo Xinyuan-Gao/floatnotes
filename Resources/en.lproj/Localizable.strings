@@ -939,3 +939,11 @@
 "（文件不存在）" = "(File does not exist)";
 "（还没有别的笔记）" = "(No other notes yet)";
 "（还没有笔记）" = "(No notes yet)";
+"取消全选" = "Deselect All";
+"已选 %lld 篇" = "Selected: %lld";
+"已选择" = "Selected";
+"未选择" = "Not selected";
+"删除所选的 %lld 篇笔记？" = "Delete the %lld selected notes?";
+"将逐篇移入废纸篓，已打开的笔记会先保存并关闭。可从悬页的修改记录逐篇撤销。" = "Notes will be moved to Trash individually. Open notes will be saved and closed first. Each deletion can be undone from XuanPage’s change history.";
+"删除 %lld 篇" = "Delete %lld Notes";
+"已删除 %lld 篇，%lld 篇未能删除" = "Deleted %lld notes; %lld could not be deleted";

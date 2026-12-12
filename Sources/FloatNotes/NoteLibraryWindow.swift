@@ -17,9 +17,16 @@ private final class NoteLibraryModel: ObservableObject {
         var id: Self { self }
     }
 
-    @Published var query = ""
+    @Published var query = "" {
+        didSet {
+            selection = nil
+            reconcileSelection()
+        }
+    }
     @Published var sort = Sort.modified
     @Published var selection: String?
+    @Published var batchSelection = NoteLibrarySelection()
+    @Published var isDeleting = false
     @Published private(set) var notes: [LibraryNote] = []
     @Published private(set) var opened: Set<String> = []
     @Published private(set) var loaded = false
@@ -41,6 +48,12 @@ private final class NoteLibraryModel: ObservableObject {
         return filtered
     }
 
+    var visibleIDs: Set<String> { Set(visibleNotes.map(\.id)) }
+
+    private func reconcileSelection() {
+        batchSelection.reconcile(visible: visibleIDs)
+    }
+
     func reload() {
         pendingRead?.cancel()
         let directory = NoteStore.shared.root
@@ -49,6 +62,7 @@ private final class NoteLibraryModel: ObservableObject {
             loaded = false
             notes = []
             selection = nil
+            batchSelection.cancel()
         }
         readRevision += 1
         let revision = readRevision
@@ -60,6 +74,7 @@ private final class NoteLibraryModel: ObservableObject {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.readRevision == revision, NoteStore.shared.root == directory else { return }
                 self.notes = entries
+                self.reconcileSelection()
                 self.loaded = true
             }
         }
@@ -78,6 +93,7 @@ private struct NoteLibraryView: View {
     let openToday: () -> Void
     let create: () -> Void
     let perform: (NoteActionRouter.Action, NoteAppearanceIdentity) -> Void
+    let deleteSelected: () -> Void
 
     @FocusState private var searchFocused: Bool
 
@@ -85,6 +101,7 @@ private struct NoteLibraryView: View {
         let notes = model.visibleNotes
         VStack(spacing: 0) {
             toolbar
+            if model.batchSelection.isSelecting { selectionToolbar }
             Divider()
             if !model.loaded {
                 ProgressView(L10n.text("正在读取笔记…"))
@@ -130,42 +147,81 @@ private struct NoteLibraryView: View {
     }
 
     private var toolbar: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                searchField
+                selectionButton
+                sortPicker
+                creationButtons
+            }
+            VStack(spacing: 10) {
+                HStack(spacing: 10) {
+                    searchField
+                    selectionButton
+                    sortPicker
+                }
+                HStack {
+                    Spacer()
+                    creationButtons
+                }
+            }
+        }
+        .disabled(model.isDeleting)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+            TextField(L10n.text("搜索标题或正文"), text: $model.query)
+                .textFieldStyle(.plain)
+                .focused($searchFocused)
+                .onSubmit(openSelected)
+                .onKeyPress(.downArrow) { moveSelection(by: 1) }
+                .onKeyPress(.upArrow) { moveSelection(by: -1) }
+            if !model.query.isEmpty {
+                Button {
+                    model.query = ""
+                    searchFocused = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.text("清空搜索"))
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 7))
+        .frame(minWidth: 132, maxWidth: .infinity)
+    }
+
+    private var selectionButton: some View {
+        Button(L10n.text("选择")) {
+            model.selection = nil
+            model.batchSelection.begin()
+        }
+        .fixedSize()
+        .disabled(model.batchSelection.isSelecting || !model.loaded)
+        .accessibilityIdentifier("LibraryBeginSelection")
+    }
+
+    private var sortPicker: some View {
+        Picker(L10n.text("排序"), selection: $model.sort) {
+            ForEach(NoteLibraryModel.Sort.allCases) { sort in
+                Text(sort == .modified ? L10n.text("最近修改") : L10n.text("名称")).tag(sort)
+            }
+        }
+        .labelsHidden()
+        .fixedSize()
+        .accessibilityLabel(L10n.text("笔记排序"))
+    }
+
+    private var creationButtons: some View {
         HStack(spacing: 10) {
-            HStack(spacing: 7) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                TextField(L10n.text("搜索标题或正文"), text: $model.query)
-                    .textFieldStyle(.plain)
-                    .focused($searchFocused)
-                    .onChange(of: model.query) { _, _ in model.selection = nil }
-                    .onSubmit(openSelected)
-                    .onKeyPress(.downArrow) { moveSelection(by: 1) }
-                    .onKeyPress(.upArrow) { moveSelection(by: -1) }
-                if !model.query.isEmpty {
-                    Button {
-                        model.query = ""
-                        searchFocused = true
-                    } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(L10n.text("清空搜索"))
-                }
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 6)
-            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 7))
-            .frame(minWidth: 132, maxWidth: .infinity)
-
-            Picker(L10n.text("排序"), selection: $model.sort) {
-                ForEach(NoteLibraryModel.Sort.allCases) { sort in
-                    Text(sort == .modified ? L10n.text("最近修改") : L10n.text("名称")).tag(sort)
-                }
-            }
-            .labelsHidden()
-            .fixedSize()
-            .accessibilityLabel(L10n.text("笔记排序"))
-
             Button(action: openToday) {
                 Label(L10n.text("今日笔记"), systemImage: "calendar")
             }
@@ -177,8 +233,32 @@ private struct NoteLibraryView: View {
             .buttonStyle(.borderedProminent)
             .fixedSize()
         }
+    }
+
+    private var selectionToolbar: some View {
+        HStack(spacing: 12) {
+            Button(model.batchSelection.containsAll(model.visibleIDs) ? L10n.text("取消全选") : L10n.text("全选")) {
+                model.batchSelection.toggleAll(model.visibleIDs)
+            }
+            .disabled(model.visibleIDs.isEmpty)
+            .accessibilityIdentifier("LibrarySelectAll")
+            Text(L10n.text("已选 \(model.batchSelection.ids.count) 篇"))
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("LibrarySelectionCount")
+            Spacer(minLength: 0)
+            Button(role: .destructive, action: deleteSelected) {
+                Label(L10n.text("删除"), systemImage: "trash")
+            }
+            .disabled(model.batchSelection.ids.isEmpty)
+            .accessibilityIdentifier("LibraryDeleteSelected")
+            Button(L10n.text("取消")) { model.batchSelection.cancel() }
+                .keyboardShortcut(.cancelAction)
+                .accessibilityIdentifier("LibraryCancelSelection")
+        }
+        .font(.system(size: 12))
+        .disabled(model.isDeleting)
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.bottom, 10)
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
@@ -200,12 +280,17 @@ private struct NoteLibraryView: View {
     private func row(_ note: LibraryNote) -> some View {
         let isOpen = model.opened.contains(note.id)
         return Button {
-            open(note)
+            if model.batchSelection.isSelecting {
+                model.batchSelection.toggle(note.id)
+            } else {
+                open(note)
+            }
         } label: {
             HStack(spacing: 12) {
-                Image(systemName: "doc.text")
+                Image(systemName: model.batchSelection.isSelecting
+                      ? (model.batchSelection.ids.contains(note.id) ? "checkmark.square.fill" : "square") : "doc.text")
                     .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(model.batchSelection.ids.contains(note.id) ? Color.accentColor : .secondary)
                     .frame(width: 18)
                     .accessibilityHidden(true)
 
@@ -232,18 +317,23 @@ private struct NoteLibraryView: View {
             .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
             .padding(.horizontal, 9)
             .padding(.vertical, 7)
-            .background(model.selection == note.id ? Color.accentColor.opacity(0.13) : .clear,
+            .background((model.batchSelection.isSelecting ? model.batchSelection.ids.contains(note.id) : model.selection == note.id)
+                        ? Color.accentColor.opacity(0.13) : .clear,
                         in: RoundedRectangle(cornerRadius: 6))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(model.isDeleting)
         .accessibilityLabel(note.id)
-        .accessibilityValue(isOpen ? L10n.text("已打开") : L10n.text("未打开"))
+        .accessibilityIdentifier("LibraryNote.\(note.id)")
+        .accessibilityValue(model.batchSelection.isSelecting
+                            ? (model.batchSelection.ids.contains(note.id) ? L10n.text("已选择") : L10n.text("未选择"))
+                            : (isOpen ? L10n.text("已打开") : L10n.text("未打开")))
         .accessibilityHint(note.preview)
         .contextMenu {
-            Text(L10n.text("\(note.id) · 仅这篇"))
-            if note.directory == NoteStore.shared.root,
+            if !model.batchSelection.isSelecting, !model.isDeleting, note.directory == NoteStore.shared.root,
                let identity = NoteStore.shared.appearanceIdentity(for: note.id) {
+                Text(L10n.text("\(note.id) · 仅这篇"))
                 Divider()
                 ForEach(NoteActionRouter.shared.actions(for: .library)) { action in
                     Button(NoteActionRouter.shared.title(for: action, identity: identity), role: action == .trash ? .destructive : nil) {
@@ -256,6 +346,7 @@ private struct NoteLibraryView: View {
     }
 
     private func openSelected() {
+        guard !model.batchSelection.isSelecting, !model.isDeleting else { return }
         let notes = model.visibleNotes
         if let note = notes.first(where: { $0.id == model.selection }) ?? notes.first {
             open(note)
@@ -335,7 +426,8 @@ final class NoteLibraryWindow {
                     self?.model.selection = newID
                     self?.reloadNotes()
                 }
-            }
+            },
+            deleteSelected: { [weak self] in self?.confirmDeleteSelected() }
         )
         let window = MeetingSensitiveWindow(contentViewController: NSHostingController(rootView: view))
         window.title = L10n.text("笔记目录")
@@ -348,6 +440,77 @@ final class NoteLibraryWindow {
         window.setFrameAutosaveName("FloatNotes.NoteLibrary")
         self.window = window
         return window
+    }
+
+    private func confirmDeleteSelected() {
+        guard let generation = MeetingPrivacyShield.presentationGeneration, !model.isDeleting,
+              let window, window.attachedSheet == nil else { return }
+        let store = NoteStore.shared
+        let directory = store.root
+        let selected = model.visibleNotes.filter { model.batchSelection.ids.contains($0.id) }
+        guard !selected.isEmpty else { return }
+        let targets = selected.compactMap { note -> (String, NoteAppearanceIdentity)? in
+            guard note.directory == directory, let identity = store.appearanceIdentity(for: note.id) else { return nil }
+            return (note.id, identity)
+        }
+        guard targets.count == selected.count else {
+            CaptureToast.shared.show(NoteActionRouter.TargetUnavailable().localizedDescription, accent: .systemOrange)
+            reloadNotes()
+            return
+        }
+        let dialog = NSAlert()
+        dialog.alertStyle = .warning
+        dialog.messageText = L10n.text("删除所选的 \(targets.count) 篇笔记？")
+        dialog.informativeText = L10n.text("将逐篇移入废纸篓，已打开的笔记会先保存并关闭。可从悬页的修改记录逐篇撤销。")
+        dialog.addButton(withTitle: L10n.text("删除 \(targets.count) 篇"))
+        dialog.addButton(withTitle: L10n.text("取消"))
+        model.isDeleting = true
+        // Always release the UI gate, even if privacy protection cancels this sheet.
+        dialog.beginSheetModal(for: window) { [weak self] response in
+            guard let self else { return }
+            guard MeetingPrivacyShield.presentationGeneration == generation, response == .alertFirstButtonReturn else {
+                self.model.isDeleting = false
+                return
+            }
+            self.delete(targets, directory: directory)
+        }
+    }
+
+    /// Use exactly the single-note save/trash/close gate. Keep failures selected and
+    /// continue with the remaining targets; identities prevent deleting a replacement or another library.
+    private func delete(_ targets: [(String, NoteAppearanceIdentity)], directory: URL) {
+        var deleted: Set<String> = []
+        var failures: [(String, Error)] = []
+        func next(_ index: Int) {
+            guard index < targets.count else {
+                model.isDeleting = false
+                if NoteStore.shared.root == directory { model.batchSelection.removeDeleted(deleted) }
+                reloadNotes()
+                guard !failures.isEmpty else { return }
+                let dialog = NSAlert()
+                dialog.alertStyle = .warning
+                dialog.messageText = L10n.text("已删除 \(deleted.count) 篇，\(failures.count) 篇未能删除")
+                dialog.informativeText = failures.prefix(8).map { "「\($0.0)」：\($0.1.localizedDescription)" }.joined(separator: "\n")
+                dialog.addButton(withTitle: L10n.text("好"))
+                if let window, window.attachedSheet == nil { dialog.beginMeetingSensitiveSheet(for: window) { _ in } }
+                return
+            }
+            let (id, identity) = targets[index]
+            guard NoteStore.shared.root == directory else {
+                failures.append(contentsOf: targets[index...].map { ($0.0, NoteStore.FileChangeError.directoryChanged) })
+                next(targets.count)
+                return
+            }
+            NoteWindowManager.shared.moveNoteToTrash(id, identity: identity) { result in
+                switch result {
+                case .success: deleted.insert(id)
+                case .failure(let error): failures.append((id, error))
+                }
+                // Closed notes complete synchronously. Yield between notes without growing the stack.
+                DispatchQueue.main.async { next(index + 1) }
+            }
+        }
+        next(0)
     }
 
     static func preview(of markdown: String) -> String {

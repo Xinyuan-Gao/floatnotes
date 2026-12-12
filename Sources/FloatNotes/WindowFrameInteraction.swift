@@ -47,16 +47,13 @@ struct WindowFrameInteraction {
         return pointed ?? displays.indices.filter { overlap($0) > 0 }.max { overlap($0) < overlap($1) }
     }
 
-    /// Fit a normal window entirely. If it cannot fit, keep its titlebar reachable and preserve its size.
+    /// Preserve horizontal overflow, including on reopen and display changes. Keep enough
+    /// header visible for a drag outside the trailing controls (which occupy up to 175pt).
+    /// Vertical bounds retain the existing behavior; oversized notes keep a reachable header.
     static func clamp(_ frame: CGRect, to visible: CGRect) -> CGRect {
         guard !visible.isEmpty, !frame.isEmpty else { return frame }
-        let x: CGFloat
-        if frame.width <= visible.width {
-            x = min(max(frame.minX, visible.minX), visible.maxX - frame.width)
-        } else {
-            let grabWidth = min(120, visible.width)
-            x = min(max(frame.minX, visible.minX + grabWidth - frame.width), visible.maxX - grabWidth)
-        }
+        let grabWidth = min(220, frame.width, visible.width)
+        let x = min(max(frame.minX, visible.minX + grabWidth - frame.width), visible.maxX - grabWidth)
         let reachableHeight = frame.height <= visible.height ? frame.height : min(30, visible.height)
         let top = min(max(frame.maxY, visible.minY + reachableHeight), visible.maxY)
         return CGRect(x: x, y: top - frame.height, width: frame.width, height: frame.height)

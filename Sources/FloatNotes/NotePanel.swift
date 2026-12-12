@@ -48,6 +48,15 @@ final class NotePanel: MeetingSensitivePanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { !isInEdgePage }
 
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        var constrained = super.constrainFrameRect(frameRect, to: screen)
+        // AppKit's titled-panel constraint otherwise pulls horizontal overflow back
+        // even after the manager accepts it. The manager keeps a grabbable header
+        // on release, restore and screen changes; retain AppKit's vertical behavior.
+        constrained.origin.x = frameRect.minX
+        return constrained
+    }
+
     private(set) var isInEdgePage = false
     private(set) var hasEdgeTab = false
     private(set) var noteID: String
@@ -90,6 +99,10 @@ final class NotePanel: MeetingSensitivePanel {
         isReleasedWhenClosed = false
         minSize = Self.expandedMinimum
         animationBehavior = .utilityWindow
+        // The initializer accepts a content rect and AppKit fits it onto the screen.
+        // Our caller supplies a validated outer frame, possibly partly offscreen.
+        // Apply it explicitly so reopening neither pulls it inward nor adds border height.
+        setFrame(initialFrame, display: false)
         standardWindowButton(.miniaturizeButton)?.isHidden = true
         standardWindowButton(.zoomButton)?.isHidden = true
 
